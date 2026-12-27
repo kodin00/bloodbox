@@ -1,0 +1,752 @@
+//! The website: a public landing page and a control panel for the admin.
+//!
+//! Pages are made on the server and need no JavaScript.
+
+use std::collections::HashMap;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::extract::rejection::{FormRejection, PathRejection, QueryRejection};
+use axum::extract::{DefaultBodyLimit, Form, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use maud::{DOCTYPE, Html, html};
+use serde::Deserialize;
+
+use crate::api::ApiKey;
+use crate::orchestrator::Orchestrator;
+use crate::sandboxes::{
+    CommandResult, DEFAULT_TIMEOUT_MINUTES, Error, MAX_TIMEOUT_MINUTES, NewCommand, NewSandbox,
+    Sandboxes, ServerInfo, random_hex,
+};
+use crate::store::{Sandbox, State as SandboxState};
+
+const COOKIE: &str = "bloodbox_session";
+const SESSION: Duration = Duration::from_hours(12);
+const MAX_SESSIONS: usize = 100;
+/// Browsers send most special characters as three, so this is larger than the limit for JSON.
+const MAX_FORM_BYTES: usize = 1024 * 1024;
+const REPOSITORY: &str = "https://github.com/tonychang04/bloodbox";
+const STYLE: &str = include_str!("style.css");
+/// Pages load nothing but their own stylesheet and can't be framed.
+const POLICY: &str = "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; \
+                      base-uri 'none'; frame-ancestors 'none'";
+
+/// The address people use to open the website, such as `https://sandboxes.example.com`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicUrl {
+    https: bool,
+    host: String,
+}
+
+impl FromStr for PublicUrl {
+    type Err = &'static str;
+
+    fn from_str(url: &str) -> Result<Self, Self::Err> {
+        let problem = "must look like https://sandboxes.example.com";
+        let (scheme, host) = url.split_once("://").ok_or(problem)?;
+        let host = host.trim_end_matches('/').to_ascii_lowercase();
+        // Browsers leave out the usual port.
+        let usual_port = if scheme == "https" { ":443" } else { ":80" };
+        let host = host.strip_suffix(usual_port).unwrap_or(&host).to_owned();
+        let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b".-:".contains(&byte);
+        if !matches!(scheme, "http" | "https") || host.is_empty() || !host.bytes().all(allowed) {
+            return Err(problem);
+        }
+        let (name, port) = host.split_once(':').unwrap_or((&host, "1"));
+        if name.is_empty() || !port.parse::<u16>().is_ok_and(|port| port > 0) {
+            return Err(problem);
+        }
+        Ok(Self {
+            https: scheme == "https",
+            host,
+        })
+    }
+}
+
+/// Decides which `Host` headers are accepted. Without this, another website could point its own name
+/// at this server and use the panel through the admin's browser.
+#[derive(Clone)]
+struct Hosts(Option<PublicUrl>);
+
+impl Hosts {
+    fn accept(&self, host: &str) -> bool {
+        self.is_public(host) || is_this_machine(host)
+    }
+
+    fn is_public(&self, host: &str) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|url| url.host.eq_ignore_ascii_case(host))
+    }
+
+    fn uses_https(&self, host: &str) -> bool {
+        self.is_public(host) && self.0.as_ref().is_some_and(|url| url.https)
+    }
+}
+
+/// Any port is fine, because an SSH tunnel can use another one.
+fn is_this_machine(host: &str) -> bool {
+    let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+    name == "127.0.0.1"
+        || host == "[::1]"
+        || name == "[::1]"
+        || name.eq_ignore_ascii_case("localhost")
+}
+
+/// Signed-in browsers. Restarting the server signs everyone out.
+#[derive(Clone, Default)]
+struct Sessions(Arc<Mutex<HashMap<String, Instant>>>);
+
+impl Sessions {
+    fn open(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
+        let mut sessions = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions.retain(|_, expires| *expires > Instant::now());
+        sessions
+    }
+
+    fn start(&self) -> Result<String, Error> {
+        let token = random_hex()? + &random_hex()?;
+        let mut sessions = self.open();
+        if sessions.len() >= MAX_SESSIONS {
+            let oldest = sessions.iter().min_by_key(|(_, expires)| **expires);
+            if let Some(oldest) = oldest.map(|(token, _)| token.clone()) {
+                sessions.remove(&oldest);
+            }
+        }
+        sessions.insert(token.clone(), Instant::now() + SESSION);
+        Ok(token)
+    }
+
+    fn contains(&self, headers: &HeaderMap) -> bool {
+        session_token(headers).is_some_and(|token| self.open().contains_key(token))
+    }
+
+    fn end(&self, headers: &HeaderMap) {
+        if let Some(token) = session_token(headers) {
+            self.open().remove(token);
+        }
+    }
+}
+
+fn session_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .find_map(|cookie| cookie.trim().strip_prefix(COOKIE)?.strip_prefix('='))
+}
+
+struct Web<O> {
+    sandboxes: Sandboxes<O>,
+    key: ApiKey,
+    sessions: Sessions,
+    hosts: Hosts,
+}
+
+impl<O> Clone for Web<O> {
+    fn clone(&self) -> Self {
+        Self {
+            sandboxes: self.sandboxes.clone(),
+            key: self.key.clone(),
+            sessions: self.sessions.clone(),
+            hosts: self.hosts.clone(),
+        }
+    }
+}
+
+type Site<O> = State<Web<O>>;
+type Id = Result<Path<String>, PathRejection>;
+
+/// Builds the website. It answers on this machine's own names and on `public_url`.
+pub fn router<O: Orchestrator>(
+    sandboxes: Sandboxes<O>,
+    key: ApiKey,
+    public_url: Option<PublicUrl>,
+) -> Router {
+    let web = Web {
+        sandboxes,
+        key,
+        sessions: Sessions::default(),
+        hosts: Hosts(public_url),
+    };
+    Router::new()
+        .route("/app", get(overview::<O>).post(create::<O>))
+        .route("/app/sandboxes/{id}", get(sandbox::<O>).post(run::<O>))
+        .route("/app/sandboxes/{id}/extend", post(extend::<O>))
+        .route("/app/sandboxes/{id}/delete", post(delete::<O>))
+        .route("/app/sandboxes/{id}/file", get(download::<O>))
+        .route_layer(middleware::from_fn_with_state(
+            web.sessions.clone(),
+            require_session,
+        ))
+        .route("/", get(landing))
+        .route("/login", get(login_page).post(login::<O>))
+        .route("/logout", post(logout::<O>))
+        .route("/style.css", get(style))
+        .layer(DefaultBodyLimit::max(MAX_FORM_BYTES))
+        .layer(middleware::from_fn_with_state(web.hosts.clone(), protect))
+        .with_state(web)
+}
+
+/// Refuses unknown names and forms sent by other websites, and adds security headers to every page.
+async fn protect(State(hosts): State<Hosts>, request: Request, next: Next) -> Response {
+    let safe = matches!(*request.method(), Method::GET | Method::HEAD);
+    let mut response = if !host(request.headers()).is_some_and(|host| hosts.accept(host)) {
+        let message = "This server doesn't know this address. Set BLOODBOX_PUBLIC_URL to it.";
+        error_page(StatusCode::MISDIRECTED_REQUEST, message)
+    } else if safe || is_same_site(request.headers()) {
+        next.run(request).await
+    } else {
+        let message = "This form was sent from another website.";
+        error_page(StatusCode::FORBIDDEN, message)
+    };
+    let headers = response.headers_mut();
+    for (name, value) in [
+        (header::CONTENT_SECURITY_POLICY, POLICY),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "same-origin"),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    headers
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
+    response
+}
+
+fn host(headers: &HeaderMap) -> Option<&str> {
+    headers.get(header::HOST)?.to_str().ok()
+}
+
+/// Browsers send `Origin` with every form, and scripts can't change it.
+fn is_same_site(headers: &HeaderMap) -> bool {
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok());
+    let (Some(origin), Some(host)) = (origin, host(headers)) else {
+        return false;
+    };
+    origin
+        .split_once("://")
+        .is_some_and(|(_, origin_host)| origin_host.eq_ignore_ascii_case(host))
+}
+
+async fn require_session(
+    State(sessions): State<Sessions>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if sessions.contains(request.headers()) {
+        next.run(request).await
+    } else {
+        Redirect::to("/login").into_response()
+    }
+}
+
+async fn style() -> impl IntoResponse {
+    let headers = [
+        (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+        (header::CACHE_CONTROL, "public, max-age=300"),
+    ];
+    (headers, STYLE)
+}
+
+fn page(title: &str, signed_in: bool, body: &Html) -> Html {
+    html! {
+        (DOCTYPE)
+        html lang="en" {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width, initial-scale=1";
+                meta name="color-scheme" content="light dark";
+                title { (title) }
+                link rel="stylesheet" href="/style.css";
+            }
+            body {
+                header.top {
+                    a.logo href="/" { "bloodbox" }
+                    nav {
+                        a href=(REPOSITORY) { "GitHub" }
+                        @if signed_in {
+                            a href="/app" { "Sandboxes" }
+                            form method="post" action="/logout" { button.link { "Sign out" } }
+                        } @else {
+                            a href="/app" { "Control panel" }
+                        }
+                    }
+                }
+                main { (body) }
+            }
+        }
+    }
+}
+
+fn error_page(status: StatusCode, message: &str) -> Response {
+    let body = html! {
+        h1 { "That didn't work" }
+        p.notice role="alert" { (message) }
+        p { a href="/app" { "Back to your sandboxes" } }
+    };
+    (status, page("Error · bloodbox", false, &body)).into_response()
+}
+
+struct WebError(Error);
+
+impl From<Error> for WebError {
+    fn from(error: Error) -> Self {
+        Self(error)
+    }
+}
+
+/// The page's own forms never cause these.
+macro_rules! bad_request {
+    ($($rejection:ty),*) => {$(
+        impl From<$rejection> for WebError {
+            fn from(rejection: $rejection) -> Self {
+                Self(Error::Invalid { code: "invalid_form", message: rejection.body_text() })
+            }
+        }
+    )*};
+}
+bad_request!(FormRejection, PathRejection, QueryRejection);
+
+impl IntoResponse for WebError {
+    fn into_response(self) -> Response {
+        if let Error::Internal(cause) = &self.0 {
+            eprintln!("bloodbox: {cause}");
+        }
+        error_page(self.0.status(), &self.0.public_message())
+    }
+}
+
+async fn landing() -> Html {
+    let example = r#"curl -X POST https://your-server/v1/sandboxes \
+  -H "Authorization: Bearer $BLOODBOX_API_KEY" -d '{"name":"demo"}'
+
+curl -X POST https://your-server/v1/sandboxes/$ID/exec \
+  -H "Authorization: Bearer $BLOODBOX_API_KEY" \
+  -d '{"command":"python3 -c \"print(6 * 7)\""}'"#;
+    let body = html! {
+        section.hero {
+            h1 { "Run code you don't trust on a server you own" }
+            p.lead {
+                "bloodbox gives each AI agent its own Linux microVM. Start one, run commands in it, "
+                "then throw it away."
+            }
+            p.actions {
+                a.button href=(REPOSITORY) { "Get it on GitHub" }
+                a href="/app" { "Open the control panel" }
+            }
+        }
+        pre.example { code { (example) } }
+        section.features {
+            div {
+                h2 { "Its own kernel" }
+                p { "On a server with KVM, every sandbox is a Firecracker microVM, not a container on a shared kernel." }
+            }
+            div {
+                h2 { "A closed network" }
+                p { "Sandboxes reach the internet, but not your server, each other or your private network." }
+            }
+            div {
+                h2 { "More from one server" }
+                p { "Idle sandboxes use little memory, so bloodbox can promise more than the server has." }
+            }
+        }
+        p.small { "bloodbox is an experiment. Don't use it for anything that matters yet." }
+    };
+    page(
+        "bloodbox: self-hosted sandboxes for AI agents",
+        false,
+        &body,
+    )
+}
+
+fn login_form(problem: Option<&str>) -> Html {
+    let body = html! {
+        section.narrow {
+            h1 { "Sign in" }
+            @if let Some(problem) = problem { p.notice role="alert" { (problem) } }
+            form.stack method="post" action="/login" {
+                label for="key" { "API key" }
+                input #key type="password" name="key" required autofocus autocomplete="current-password";
+                p.small { "The value of " code { "BLOODBOX_API_KEY" } " on your server." }
+                button { "Sign in" }
+            }
+        }
+    };
+    page("Sign in · bloodbox", false, &body)
+}
+
+async fn login_page() -> Html {
+    login_form(None)
+}
+
+#[derive(Deserialize)]
+struct Login {
+    key: String,
+}
+
+async fn login<O: Orchestrator>(
+    State(web): Site<O>,
+    headers: HeaderMap,
+    form: Result<Form<Login>, FormRejection>,
+) -> Result<Response, WebError> {
+    let Form(Login { key }) = form?;
+    if !web.key.matches(key.trim()) {
+        let form = login_form(Some("That key isn't right."));
+        return Ok((StatusCode::UNAUTHORIZED, form).into_response());
+    }
+    let token = web.sessions.start()?;
+    // Over plain HTTP on this machine, some browsers would refuse a Secure cookie.
+    let https = host(&headers).is_some_and(|host| web.hosts.uses_https(host));
+    let secure = if https { "; Secure" } else { "" };
+    let cookie = format!(
+        "{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{secure}",
+        SESSION.as_secs()
+    );
+    Ok(([(header::SET_COOKIE, cookie)], Redirect::to("/app")).into_response())
+}
+
+async fn logout<O: Orchestrator>(State(web): Site<O>, headers: HeaderMap) -> impl IntoResponse {
+    web.sessions.end(&headers);
+    let cookie = format!("{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
+    ([(header::SET_COOKIE, cookie)], Redirect::to("/"))
+}
+
+fn badge(state: SandboxState) -> Html {
+    let state = state.as_str();
+    html! { span class={ "badge " (state) } { (state) } }
+}
+
+fn display_name(sandbox: &Sandbox) -> &str {
+    if sandbox.name.is_empty() {
+        &sandbox.id[..sandbox.id.len().min(8)]
+    } else {
+        &sandbox.name
+    }
+}
+
+/// `2026-12-28T09:30:00Z` as `2026-12-28 09:30 UTC`.
+fn time(timestamp: &str) -> Html {
+    let short = timestamp.get(..16).unwrap_or(timestamp).replace('T', " ");
+    html! {
+        @if timestamp.is_empty() { "never" } @else { time datetime=(timestamp) { (short) " UTC" } }
+    }
+}
+
+fn usage(info: &ServerInfo) -> Html {
+    let (used, limits) = (&info.used, &info.limits);
+    let rows = [
+        ("Sandboxes", used.sandboxes, limits.max_sandboxes, ""),
+        ("CPUs promised", used.cpus, limits.cpus, ""),
+        ("Memory promised", used.memory_mb, limits.memory_mb, " MB"),
+    ];
+    html! {
+        section.usage aria-label="Server use" {
+            @for (label, used, limit, unit) in rows {
+                div {
+                    span { (label) }
+                    strong { (used) " of " (limit) (unit) }
+                    progress max=(limit) value=(used) aria-label=(label) {}
+                }
+            }
+        }
+    }
+}
+
+async fn overview<O: Orchestrator>(State(web): Site<O>) -> Result<Html, WebError> {
+    let info = web.sandboxes.info().await?;
+    let all = web.sandboxes.list().await?;
+    let body = html! {
+        h1 { "Sandboxes" }
+        (usage(&info))
+        @if all.is_empty() {
+            p.empty { "No sandboxes yet. Create the first one below." }
+        } @else {
+            div.scroll { table {
+                thead { tr { th { "Name" } th { "State" } th { "Size" } th { "Image" } th { "Expires" } } }
+                tbody {
+                    @for found in &all {
+                        tr {
+                            td { a href={ "/app/sandboxes/" (found.id) } { (display_name(found)) } }
+                            td { (badge(found.state)) }
+                            td { (found.cpus) " CPU, " (found.memory_mb) " MB" }
+                            td { (found.image) }
+                            td { (time(&found.expires_at)) }
+                        }
+                    }
+                }
+            } }
+        }
+        section.card {
+            h2 { "New sandbox" }
+            form.grid method="post" action="/app" {
+                label { "Name (optional)"
+                    input name="name" maxlength="40" pattern="[a-z0-9\\-]*" placeholder="my-agent"
+                        title="Lowercase letters, digits and hyphens";
+                }
+                label { "Image"
+                    select name="image" {
+                        @for image in &info.images { option selected[image == "default"] { (image) } }
+                    }
+                }
+                label { "CPUs" input type="number" name="cpus" value="1" min="1" max="8" required; }
+                label { "Memory in MB"
+                    input type="number" name="memory_mb" value="512" min="128" max="16384" required;
+                }
+                label { "Minutes until it's deleted"
+                    input type="number" name="timeout_minutes" value=(DEFAULT_TIMEOUT_MINUTES)
+                        min="1" max=(MAX_TIMEOUT_MINUTES) required;
+                }
+                label.check { input type="checkbox" name="internet" value="yes" checked; "Internet access" }
+                button { "Create sandbox" }
+            }
+        }
+    };
+    Ok(page("Sandboxes · bloodbox", true, &body))
+}
+
+#[derive(Deserialize)]
+struct CreateForm {
+    name: String,
+    image: String,
+    cpus: u32,
+    memory_mb: u32,
+    timeout_minutes: u32,
+    /// Browsers leave out a box that isn't checked.
+    internet: Option<String>,
+}
+
+async fn create<O: Orchestrator>(
+    State(web): Site<O>,
+    form: Result<Form<CreateForm>, FormRejection>,
+) -> Result<Redirect, WebError> {
+    let Form(form) = form?;
+    let new = NewSandbox {
+        name: form.name,
+        image: form.image,
+        cpus: form.cpus,
+        memory_mb: form.memory_mb,
+        timeout_minutes: form.timeout_minutes,
+        internet: form.internet.is_some(),
+    };
+    let made = web.sandboxes.create(new).await?;
+    Ok(Redirect::to(&format!("/app/sandboxes/{}", made.id)))
+}
+
+fn sandbox_page(found: &Sandbox, command: &str, result: Option<&CommandResult>) -> Html {
+    let path = format!("/app/sandboxes/{}", found.id);
+    let body = html! {
+        p { a href="/app" { "← All sandboxes" } }
+        div.title { h1 { (display_name(found)) } (badge(found.state)) }
+        @if !found.reason.is_empty() { p.notice { (found.reason) } }
+        dl {
+            dt { "ID" } dd { code { (found.id) } }
+            dt { "Size" } dd { (found.cpus) " CPU, " (found.memory_mb) " MB" }
+            dt { "Image" } dd { (found.image) }
+            dt { "Internet" } dd { @if found.internet { "On" } @else { "Off" } }
+            dt { "Created" } dd { (time(&found.created_at)) }
+            dt { "Expires" } dd { (time(&found.expires_at)) }
+        }
+        // Shown even if the sandbox expired while the command finished.
+        @if let Some(result) = result {
+            section.card { h2 { "Result" } (output(result)) }
+        }
+        @if found.state == SandboxState::Running {
+            section.card {
+                h2 { "Run a command" }
+                form.stack method="post" action=(path) {
+                    label for="command" { "Command" }
+                    textarea #command name="command" rows="3" required spellcheck="false" { (command) }
+                    button { "Run" }
+                }
+            }
+            section.card {
+                h2 { "Download a file" }
+                form.row method="get" action={ (path) "/file" } {
+                    label for="path" { "Path" }
+                    input #path name="path" required pattern="/.*" placeholder="/work/result.txt"
+                        title="Starts with /";
+                    button.quiet { "Download" }
+                }
+            }
+            section.card {
+                h2 { "Keep it at least" }
+                form.row method="post" action={ (path) "/extend" } {
+                    label for="minutes" { "Minutes from now" }
+                    input #minutes type="number" name="timeout_minutes" value=(DEFAULT_TIMEOUT_MINUTES)
+                        min="1" max=(MAX_TIMEOUT_MINUTES) required;
+                    button.quiet { "Extend" }
+                }
+            }
+        }
+        form method="post" action={ (path) "/delete" } {
+            button.danger { "Delete sandbox" }
+            p.small { "This deletes its files too, and can't be undone." }
+        }
+    };
+    page(&format!("{} · bloodbox", display_name(found)), true, &body)
+}
+
+fn output(result: &CommandResult) -> Html {
+    html! {
+        div.output role="status" {
+            p {
+                @if result.timed_out { "Stopped: it took too long." }
+                @else if let Some(code) = result.exit_code { "Exit code " (code) }
+                @else { "The command was killed." }
+                @if result.truncated { " Some output was cut off." }
+            }
+            @if !result.stdout.is_empty() { pre { (result.stdout) } }
+            @if !result.stderr.is_empty() { h3 { "Errors" } pre { (result.stderr) } }
+            @if result.stdout.is_empty() && result.stderr.is_empty() { p.small { "No output." } }
+        }
+    }
+}
+
+async fn sandbox<O: Orchestrator>(State(web): Site<O>, id: Id) -> Result<Html, WebError> {
+    let Path(id) = id?;
+    Ok(sandbox_page(&web.sandboxes.get(&id).await?, "", None))
+}
+
+#[derive(Deserialize)]
+struct CommandForm {
+    command: String,
+}
+
+async fn run<O: Orchestrator>(
+    State(web): Site<O>,
+    id: Id,
+    form: Result<Form<CommandForm>, FormRejection>,
+) -> Result<Html, WebError> {
+    let (Path(id), Form(CommandForm { command })) = (id?, form?);
+    let new = NewCommand {
+        // Browsers send line breaks as CR LF, which a shell doesn't understand.
+        command: command.replace("\r\n", "\n"),
+        env: std::collections::BTreeMap::new(),
+        cwd: None,
+        timeout_seconds: None,
+    };
+    let result = web.sandboxes.exec(&id, new).await?;
+    let found = web.sandboxes.get(&id).await?;
+    Ok(sandbox_page(&found, &command, Some(&result)))
+}
+
+#[derive(Deserialize)]
+struct ExtendForm {
+    timeout_minutes: u32,
+}
+
+async fn extend<O: Orchestrator>(
+    State(web): Site<O>,
+    id: Id,
+    form: Result<Form<ExtendForm>, FormRejection>,
+) -> Result<Redirect, WebError> {
+    let (Path(id), Form(ExtendForm { timeout_minutes })) = (id?, form?);
+    let found = web.sandboxes.extend(&id, timeout_minutes).await?;
+    Ok(Redirect::to(&format!("/app/sandboxes/{}", found.id)))
+}
+
+async fn delete<O: Orchestrator>(State(web): Site<O>, id: Id) -> Result<Redirect, WebError> {
+    let Path(id) = id?;
+    web.sandboxes.delete(&id).await?;
+    Ok(Redirect::to("/app"))
+}
+
+#[derive(Deserialize)]
+struct FileQuery {
+    path: String,
+}
+
+async fn download<O: Orchestrator>(
+    State(web): Site<O>,
+    id: Id,
+    query: Result<Query<FileQuery>, QueryRejection>,
+) -> Result<Response, WebError> {
+    let (Path(id), Query(FileQuery { path })) = (id?, query?);
+    let body = web.sandboxes.read_file(&id, &path).await?;
+    // Only safe characters can go into the header.
+    let name: String = path
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let headers = [
+        (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+        (
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{name}\""),
+        ),
+    ];
+    Ok((headers, body).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_known_addresses_are_accepted() {
+        let url: PublicUrl = "https://Box.example.com/".parse().unwrap_or(PublicUrl {
+            https: false,
+            host: String::new(),
+        });
+        let hosts = Hosts(Some(url));
+        for good in [
+            "box.example.com",
+            "BOX.example.com",
+            "127.0.0.1:8080",
+            "localhost:9000",
+            "localhost",
+        ] {
+            assert!(hosts.accept(good), "{good}");
+        }
+        for bad in [
+            "evil.test",
+            "box.example.com:8080",
+            "box.example.com.evil.test",
+            "localhost.evil.test",
+            "",
+        ] {
+            assert!(!hosts.accept(bad), "{bad}");
+        }
+        assert!(hosts.uses_https("box.example.com"));
+        assert!(!hosts.uses_https("127.0.0.1:8080"));
+        for (url, host) in [
+            ("https://box.test:443", "box.test"),
+            ("http://box.test:80", "box.test"),
+            ("https://box.test:8443", "box.test:8443"),
+        ] {
+            let parsed = url.parse::<PublicUrl>().map(|url| url.host);
+            assert_eq!(parsed.as_deref(), Ok(host));
+        }
+        for bad in [
+            "box.example.com",
+            "ftp://box",
+            "https://",
+            "https://a/b",
+            "https://a@b",
+            "https://a:b",
+            "https://a:0",
+            "https://:443",
+            "https://a:99999",
+        ] {
+            assert!(bad.parse::<PublicUrl>().is_err(), "{bad}");
+        }
+    }
+}
