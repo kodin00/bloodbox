@@ -1,3 +1,7 @@
 .blood/
 .env
 .DS_Store
+*.db
+*.db-*
+/blood/bloodbox
+*.o
