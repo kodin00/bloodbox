@@ -1,0 +1,10 @@
+[Unit]
+Description=Check of the firewall rules for bloodbox sandboxes
+After=bloodbox-network.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/bloodbox/check-network.sh
+# Otherwise, the log would get three lines every 15 seconds.
+SyslogLevel=warning
+LogLevelMax=notice

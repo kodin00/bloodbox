@@ -130,6 +130,7 @@ jobs:
       - run: ../sdk/test.sh target/debug/bloodbox
       - run: ../scripts/stress.py target/debug/bloodbox 24
       - run: shellcheck --severity=warning ../scripts/*.sh ../sdk/*.sh ../deploy/*.sh ../deploy/bloodbox-init
+      - run: ../scripts/test-build-image.sh
   # Real sandboxes, with both versions of the server. GitHub's Linux runners have KVM.
   e2e:
     runs-on: ubuntu-24.04
@@ -201,7 +202,9 @@ jobs:
           sudo BLOODBOX_SERVER="$SERVER" BLOODBOX_AGENT_BINARY="$AGENT" deploy/install.sh
           # Pretend this machine is small, so the test can oversell it.
           printf 'BLOODBOX_MEMORY_MB=1024\nBLOODBOX_MEMORY_OVERSELL=2\n' | sudo tee -a /etc/bloodbox/bloodbox.env
-          sudo systemctl restart bloodbox
+          # This removes all firewall rules, so load bloodbox's again. The test reloads it later.
+          sudo systemctl start nftables
+          sudo systemctl restart bloodbox-network bloodbox
           sleep 2
           key=$(sudo sed -n 's/^BLOODBOX_API_KEY=//p' /etc/bloodbox/bloodbox.env)
           echo "::add-mask::$key"
@@ -218,7 +221,7 @@ jobs:
         if: failure()
         run: |
           cat server.log || true
-          sudo journalctl -u bloodbox -u bloodbox-network --no-pager | tail -100
+          sudo journalctl -u bloodbox -u bloodbox-network -u bloodbox-network-check --no-pager | tail -100
           sudo nft list table inet bloodbox || true
   # Follows the guides word for word on a clean machine.
   docs:

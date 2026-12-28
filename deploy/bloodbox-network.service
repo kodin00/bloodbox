@@ -2,12 +2,17 @@
 Description=Network for bloodbox sandboxes
 After=network-online.target docker.service nftables.service
 Wants=network-online.target docker.service
+# nftables.service removes all firewall rules when it stops, restarts or reloads, also the ones for sandboxes. After a
+# reload they are loaded again. If it stops or restarts, so does bloodbox, before the rules are gone.
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 EnvironmentFile=/etc/bloodbox/bloodbox.env
 ExecStart=/usr/local/lib/bloodbox/network.sh
+ExecReload=/usr/local/lib/bloodbox/network.sh
 
 [Install]
 WantedBy=multi-user.target

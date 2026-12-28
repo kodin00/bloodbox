@@ -10,6 +10,8 @@ const SESSION_SECONDS: u64 = 43_200
 const MAX_SESSIONS: u64 = 100
 /// Browsers send most special characters as three, so this is larger than the limit for JSON.
 const MAX_FORM_BYTES: u64 = 1_048_576
+/// The login form only has the key.
+const MAX_LOGIN_BYTES: u64 = 16_384
 const REPOSITORY: str = "https://github.com/tonychang04/bloodbox"
 /// Pages load nothing but their own stylesheet and can't be framed.
 const POLICY: str = "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
@@ -427,6 +429,11 @@ pub fn answer_web(req: http.Request) -> http.Response
             VmError { reason } => error_page(502, reason),
         }
     }
+    protect(move answer)
+}
+
+/// Adds the security headers that every page has.
+fn protect(move answer: http.Response) -> http.Response {
     if answer.header("Content-Security-Policy").is_none() { answer = answer.with_header("Content-Security-Policy", POLICY) }
     if answer.header("Cache-Control").is_none() { answer = answer.with_header("Cache-Control", "no-store") }
     answer.with_header("X-Content-Type-Options", "nosniff").with_header("Referrer-Policy", "same-origin")

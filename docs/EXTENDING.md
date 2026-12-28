@@ -33,6 +33,9 @@ To start from another image, it needs `/bin/sh` and a user with ID 1000. Termina
 Firecracker also needs `tini`, `iproute2`, `mount`, `util-linux`, `hostname` and the usual core tools,
 and its build tells you if one is missing.
 
+The Firecracker build adds a few files in `/etc`, `/usr/local/bin` and `/usr/local/sbin`, and never writes outside the
+image. If your image has a link in place of one of these folders, it must be a relative one that stays inside the image.
+
 ## Add a backend
 
 A backend starts and stops sandboxes. Implement `Orchestrator` from

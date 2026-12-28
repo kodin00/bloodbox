@@ -29,7 +29,8 @@ sudo ../deploy/install.sh
 ```
 
 Docker is only used to build sandbox images. The installer checks the checksums of everything it
-downloads, creates a `bloodbox` user, and starts two services: `bloodbox-network` and `bloodbox`.
+downloads, creates a `bloodbox` user, and starts two services, `bloodbox-network` and `bloodbox`, and a timer that
+checks the firewall rules.
 
 ### Install a download instead
 
@@ -203,14 +204,20 @@ Start with the defaults, watch `free -m` while your real work runs, and raise th
 | Change the API key | Edit `/etc/bloodbox/bloodbox.env`, then restart |
 | Back up | Copy `/etc/bloodbox/bloodbox.env`. Sandboxes are temporary and aren't backed up. |
 
+**If you use nftables for your own firewall**, apply changes with `sudo systemctl reload nftables`. The rules for
+sandboxes are loaded again right after it, and sandboxes go on. A restart of `nftables`, which an update of its package
+does too, also restarts bloodbox and **stops all running sandboxes**. If you stop `nftables`, bloodbox stops as well, and
+you start it again with `sudo systemctl start bloodbox`. Any other command that removes the rules leaves sandboxes without
+them for up to 15 seconds.
+
 To remove bloodbox and **all its sandboxes and images**:
 
 ```sh
-sudo systemctl disable --now bloodbox bloodbox-network
+sudo systemctl disable --now bloodbox bloodbox-network bloodbox-network-check.timer
 sudo nft delete table inet bloodbox
 sudo rm -r /etc/bloodbox /var/lib/bloodbox /usr/local/lib/bloodbox
 sudo rm /usr/local/bin/bloodbox /usr/local/bin/firecracker /etc/systemd/system/bloodbox*.service \
-  /etc/udev/rules.d/99-bloodbox-kvm.rules
+  /etc/systemd/system/bloodbox*.timer /etc/udev/rules.d/99-bloodbox-kvm.rules
 sudo userdel bloodbox
 ```
 
@@ -224,7 +231,9 @@ Restart the server afterwards to remove the network devices. If you [made a disk
 |---|---|
 | `/dev/kvm is missing` | Turn on virtualization in the BIOS, or nested virtualization at your cloud provider |
 | `the VM stopped while booting` | The message ends with the VM's last output. Check that there's free memory and disk. |
+| The installer says that `images` or `vmlinux` is a link, or doesn't belong to root | Only root should be able to change these. If you moved one to another disk, mount it there instead of using a link. If you didn't change anything, find out what did before you go on. |
 | `the server doesn't have enough free memory left` | Delete sandboxes, or lower `BLOODBOX_MIN_FREE_MEMORY_MB` |
+| `the firewall rules can't be restored` | bloodbox stopped, because sandboxes would not be isolated. `systemctl status bloodbox-network` shows why. Then run `sudo systemctl start bloodbox`. |
 | Sandboxes have no internet | `systemctl status bloodbox-network`, and check that no other firewall blocks forwarded traffic |
 
 ## Without KVM

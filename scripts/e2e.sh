@@ -2,7 +2,8 @@
 # Tests a running bloodbox server with real sandboxes. Deletes the sandboxes it creates.
 #
 #   BLOODBOX_API_KEY=... scripts/e2e.sh docker
-#   sudo BLOODBOX_API_KEY=... scripts/e2e.sh firecracker   also checks isolation and crashes
+#   sudo BLOODBOX_API_KEY=... scripts/e2e.sh firecracker   also checks isolation and crashes,
+#                                                          and reloads nftables.service if it runs
 #
 # The server must allow 5 sandboxes and must have none. Needs curl and jq. Set BLOODBOX_CLI to the
 # bloodbox binary to test the command line too.
@@ -134,6 +135,20 @@ if [ "$backend" = firecracker ]; then
   check "the test web server works" 200 "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://$gateway:9123/")"
   check "a sandbox can't reach the server" blocked "$(reach "$first" "http://$gateway:9123/")"
   check "nor through its other address" blocked "$(reach "$first" "http://$own:9123/")"
+  # Other programs can remove the firewall rules while sandboxes run.
+  isolated() { # prints whether the rules came back, and what the sandbox can reach then
+    for _ in $(seq 30); do nft list table inet bloodbox >/dev/null 2>&1 && break; sleep 1; done
+    nft list table inet bloodbox >/dev/null 2>&1 && echo restored || echo missing
+    echo "server $(reach "$first" "http://$gateway:9123/"), internet $(reach "$first" https://example.com)"
+  }
+  nft delete table inet bloodbox
+  check "deleted firewall rules come back" $'restored\nserver blocked, internet reached' "$(isolated)"
+  if systemctl is-active --quiet nftables; then
+    systemctl stop bloodbox-network-check.timer # So only the reload can restore them.
+    systemctl reload nftables
+    check "and so do they after a reload of nftables" $'restored\nserver blocked, internet reached' "$(isolated)"
+    systemctl start bloodbox-network-check.timer
+  fi
   check "a sandbox can't reach cloud metadata" blocked "$(reach "$first" http://169.254.169.254/)"
   run "$second" 'nohup python3 -m http.server 9124 >/dev/null 2>&1 & sleep 1' >/dev/null
   check "a sandbox can reach itself" reached "$(reach "$second" "http://$(address "$second"):9124/")"
@@ -270,6 +285,7 @@ remove_created
 check "every sandbox is gone" 0 "$(api GET /sandboxes | jq length)"
 if [ "$backend" = firecracker ]; then
   check "no VM is left" "" "$(pgrep -x firecracker || true)"
+  check "the server can't replace the kernel or the images" "root bloodbox 1770" "$(stat -c '%U %G %a' /var/lib/bloodbox)"
   check "no disk is left" "" "$(find /var/lib/bloodbox/vms /var/lib/bloodbox/saved -mindepth 1)"
 else
   check "no container is left" "" "$(containers)"

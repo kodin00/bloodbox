@@ -63,12 +63,17 @@ echo "Installing bloodbox"
 getent group kvm >/dev/null || groupadd --system kvm
 id bloodbox >/dev/null 2>&1 || useradd --system --home-dir "$data" --shell /usr/sbin/nologin bloodbox
 install -d -m 755 /usr/local/lib/bloodbox
-install -d -m 750 -o bloodbox -g bloodbox "$data"
-install -d -m 755 "$data/images"
+# The server keeps its own files here, but the sticky bit stops it from replacing root's.
+install -d -m 1770 -o root -g bloodbox "$data"
+[ -d "$data/images" ] || mkdir -m 755 "$data/images"
+for path in "$data/images" "$data/vmlinux"; do
+  [ ! -L "$path" ] || fail "$path is a link. Replace it with what it leads to, if you made it. A mount works too."
+  [ ! -e "$path" ] || [ "$(stat -c %u "$path")" = 0 ] || fail "$path doesn't belong to root. Find out why, then remove it and run this again."
+done
 install -m 755 "$server" /usr/local/bin/bloodbox
-install -m 755 "$root/deploy/network.sh" /usr/local/lib/bloodbox/network.sh
+install -m 755 "$root/deploy/network.sh" "$root/deploy/check-network.sh" /usr/local/lib/bloodbox/
 download "$kernel_base/$arch/$kernel" "$kernel_sha" "$work/vmlinux"
-install -m 644 "$work/vmlinux" "$data/vmlinux"
+install -T -m 644 "$work/vmlinux" "$data/vmlinux"
 
 echo "Building the default image"
 "$root/deploy/build-image.sh" default "$root/images/default" "$agent" "$data/images"
@@ -89,9 +94,9 @@ fi
 echo 'KERNEL=="kvm", GROUP="kvm", MODE="0660"' >/etc/udev/rules.d/99-bloodbox-kvm.rules
 udevadm control --reload && udevadm trigger --name-match=kvm && udevadm settle
 
-install -m 644 "$root/deploy/bloodbox.service" "$root/deploy/bloodbox-network.service" /etc/systemd/system/
+install -m 644 "$root"/deploy/bloodbox*.service "$root"/deploy/bloodbox*.timer /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --quiet bloodbox-network bloodbox
+systemctl enable --quiet bloodbox-network bloodbox-network-check.timer bloodbox
 systemctl restart bloodbox-network bloodbox
 
 port=$(sed -n 's/^BLOODBOX_PORT=//p' /etc/bloodbox/bloodbox.env | tail -1)

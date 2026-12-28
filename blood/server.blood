@@ -9,36 +9,43 @@ const REQUEST_TIMEOUT_MS: u64 = 30_000
 /// The same limit for the whole request.
 const UPLOAD_TIMEOUT_MS: u64 = 600_000
 const SEND_TIMEOUT_MS: u64 = 60_000
+/// Anyone can connect, but there are only so many workers. So this is the limit for the head of a request, and
+/// for the login form.
+const STRANGER_TIMEOUT_MS: u64 = 10_000
+/// How long a refused client may keep sending.
+const DRAIN_MS: u64 = 1_000
 const CLEAN_UP_SECONDS: i64 = 15
 
 fn date() -> [u8; 37] needs { std.sys.Clock } { http.date_header(std.sys.Clock.wall()) }
 
-/// Reads one whole request, of which the client already sent `rx`. Returns `.None` if the client left or sent
-/// something that makes no sense.
-fn read_request(mut socket: http.Socket, move rx: std.bytes.Bytes) -> Option<http.Request> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let seen: u64 = 0
+/// Reads the body into `req`, up to `whole` bytes with the head. Returns false if the client left or was too slow.
+fn read_body(mut socket: http.Socket, mut req: http.Request, whole: u64, within_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let start = std.sys.Clock.now()
-    loop {
-        match http.next_request_with_limits(rx.view_of(), mut seen, http.ConnLimits { max_head: MAX_HEAD, max_headers: 100, max_body: MAX_FILE_BYTES }) {
-            .Whole { req } => return .Some(http.Request.from_wire(req, move rx)),
-            .Refused { status, .. } => {
-                let code = if status == 413 { "invalid_body" } else { "invalid_request" }
-                send(mut socket, http.Response.error_json(status, code, "the request couldn't be read"), true)
-                return .None
+    while req.rx.len() < whole {
+        // A slow connection can still send a large file, as long as it keeps sending.
+        let deadline = std.num.min(std.sys.Clock.now() + REQUEST_TIMEOUT_MS * NS_PER_MS, start + within_ms * NS_PER_MS)
+        let count = socket.read(mut req.rx, 65536, deadline) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .TimedOut { send(mut socket, http.Response.error_json(408, "invalid_request", "the request took too long"), true) }
+                return false
             },
-            .More => {
-                // A slow connection can still send a large file, as long as it keeps sending.
-                let deadline = std.num.min(std.sys.Clock.now() + REQUEST_TIMEOUT_MS * NS_PER_MS, start + UPLOAD_TIMEOUT_MS * NS_PER_MS)
-                let count = socket.read(mut rx, 65536, deadline) catch {
-                    std.sys.IoError { kind, .. } => {
-                        if kind is .TimedOut { send(mut socket, http.Response.error_json(408, "invalid_request", "the request took too long"), true) }
-                        return .None
-                    },
-                    _ => return .None,
-                }
-                if count == 0 { return .None }
-            },
+            _ => return false,
         }
+        if count == 0 { return false }
+    }
+    true
+}
+
+/// Reads what a client is still sending, for a moment. Closing at once would reset the connection, and the
+/// client may then never see its answer.
+fn drain(mut socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + DRAIN_MS * NS_PER_MS
+    let total: u64 = 0
+    while total < MAX_FILE_BYTES {
+        let ignored = std.bytes.Bytes.new()
+        let count = socket.read(mut ignored, 65536, deadline) catch { _ => return }
+        if count == 0 { return }
+        total += count
     }
 }
 
@@ -85,7 +92,7 @@ fn serve_connection(move fd: std.os.Fd)
     if !Traffic.enter() { std.sys.Net.close_quiet(move fd); return }
     defer Traffic.leave()
     let rest = std.bytes.Bytes.new()
-    let .Some(head) = read_head(fd, mut rest, REQUEST_TIMEOUT_MS) else { std.sys.Net.close_quiet(move fd); return }
+    let .Some(head) = read_head(fd, mut rest, STRANGER_TIMEOUT_MS) else { std.sys.Net.close_quiet(move fd); return }
     if preview_token(head.get("host") ?? "", Settings.preview_domain()) is .Some(token) {
         serve_preview(fd, head, rest, token)
         std.sys.Net.close_quiet(move fd)
@@ -115,12 +122,43 @@ fn serve_connection(move fd: std.os.Fd)
         return
     }
     let socket = http.Socket.from_fd(move fd) catch { _ => return }
-    if read_request(mut socket, move rx) is .Some(req) {
-        let path = std.text.from_utf8_lossy(req.path())
-        let is_api = path == "/healthz" || path == "/v1" || path.starts_with("/v1/")
-        send(mut socket, if is_api { answer_api(req) } else { answer_site(req, path) }, !(req.method() is .Head))
-    }
+    answer_request(mut socket, move rx)
     http.Socket.close(move socket)
+}
+
+/// Answers an ordinary request. `rx` has its whole head, and what the client already sent after it.
+fn answer_request(mut socket: http.Socket, move rx: std.bytes.Bytes)
+    needs { Access, Sessions, Records, Vm, Busy, Settings, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio }
+{
+    let seen: u64 = 0
+    let (head, end) = match http.next_head(rx.view_of(), mut seen, http.ConnLimits { max_head: MAX_HEAD, max_headers: 100 }) {
+        .Whole { head, end } => (head, end),
+        .Refused { status, .. } => {
+            send(mut socket, http.Response.error_json(status, "invalid_request", "the request couldn't be read"), true)
+            return
+        },
+        .More => return,
+    }
+    let req = http.Request.from_wire(http.WireRequest { head, body: std.bytes.Span { off: end.to_u32(), len: 0 } }, move rx)
+    let path = std.text.from_utf8_lossy(req.path())
+    let is_api = path == "/healthz" || path == "/v1" || path.starts_with("/v1/")
+    let is_known = if is_api { Access.is_admin(req.bearer() ?? "") } else { is_signed_in(req.header("cookie") ?? "") }
+    // Without the key or a session, only the login form has a body that matters. All other requests get the same
+    // answer without it, so it isn't read.
+    let most = if is_known { if is_api { api_body_limit(req) } else { MAX_FORM_BYTES } } else if path == "/login" { MAX_LOGIN_BYTES } else { 0 }
+    let answer = if most > 0 && head.chunked {
+        http.Response.error_json(501, "invalid_request", "the request couldn't be read")
+    } else if most > 0 && head.content_length > most {
+        if is_api { problem_response(body_too_large()) } else { protect(error_page(413, "the form is too large")) }
+    } else {
+        if most > 0 {
+            if !read_body(mut socket, mut req, end + head.content_length, if is_known { UPLOAD_TIMEOUT_MS } else { STRANGER_TIMEOUT_MS }) { return }
+            req.body_span = std.bytes.Span { off: end.to_u32(), len: head.content_length.to_u32() }
+        }
+        if is_api { answer_api(req) } else { answer_site(req, path) }
+    }
+    send(mut socket, move answer, !(req.method() is .Head))
+    if head.chunked || req.rx.len() - end < head.content_length { drain(mut socket) }
 }
 
 /// Pages for browsers. Addresses that don't exist answer in JSON, like in the API.

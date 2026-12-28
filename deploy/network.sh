@@ -1,29 +1,14 @@
 #!/usr/bin/env bash
-# Prepares the network for Firecracker sandboxes. Runs as root when the machine boots.
+# Prepares the network for Firecracker sandboxes. Runs as root when the machine boots, and again when something
+# has removed the firewall rules. Running sandboxes keep their devices and connections.
 #
 # Each slot gets one network device and four addresses from 172.30.0.0/16, which must match
 # rust/server/src/firecracker.rs. Sandboxes can reach the internet, but not this machine, other
 # sandboxes, private networks or cloud metadata.
 set -euo pipefail
 
-user=${BLOODBOX_USER:-bloodbox}
-slots=${BLOODBOX_MAX_SANDBOXES:-5}
-if ! [[ $slots =~ ^[0-9]{1,5}$ ]] || ((10#$slots < 1 || 10#$slots > 16384)); then
-  echo "BLOODBOX_MAX_SANDBOXES must be from 1 to 16384" >&2
-  exit 1
-fi
-slots=$((10#$slots)) # Otherwise, a leading zero would mean octal.
-
-for ((slot = 0; slot < slots; slot++)); do
-  device=bloodbox$slot
-  first=$((slot * 4))
-  if [ ! -e "/sys/class/net/$device" ]; then ip tuntap add dev "$device" mode tap user "$user"; fi
-  sysctl -q -w "net.ipv6.conf.$device.disable_ipv6=1"
-  ip addr replace "172.30.$((first / 256)).$((first % 256 + 1))/30" dev "$device"
-  ip link set "$device" up
-done
-sysctl -q -w net.ipv4.ip_forward=1
-
+# The rules come first, because sandboxes may already be running. They match devices that don't exist yet, and
+# are replaced in one step, so there is never a moment without them.
 nft -f - <<'RULES'
 table inet bloodbox
 delete table inet bloodbox
@@ -60,6 +45,24 @@ table inet bloodbox {
   }
 }
 RULES
+
+user=${BLOODBOX_USER:-bloodbox}
+slots=${BLOODBOX_MAX_SANDBOXES:-5}
+if ! [[ $slots =~ ^[0-9]{1,5}$ ]] || ((10#$slots < 1 || 10#$slots > 16384)); then
+  echo "BLOODBOX_MAX_SANDBOXES must be from 1 to 16384" >&2
+  exit 1
+fi
+slots=$((10#$slots)) # Otherwise, a leading zero would mean octal.
+
+for ((slot = 0; slot < slots; slot++)); do
+  device=bloodbox$slot
+  first=$((slot * 4))
+  if [ ! -e "/sys/class/net/$device" ]; then ip tuntap add dev "$device" mode tap user "$user"; fi
+  sysctl -q -w "net.ipv6.conf.$device.disable_ipv6=1"
+  ip addr replace "172.30.$((first / 256)).$((first % 256 + 1))/30" dev "$device"
+  ip link set "$device" up
+done
+sysctl -q -w net.ipv4.ip_forward=1
 
 # Docker drops forwarded traffic by default, so let sandboxes through its chain. The rules above
 # still decide what they can reach.

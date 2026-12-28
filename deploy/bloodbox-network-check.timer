@@ -1,0 +1,13 @@
+[Unit]
+Description=Regular check of the firewall rules for bloodbox sandboxes
+# Runs as long as the network is set up.
+BindsTo=bloodbox-network.service
+After=bloodbox-network.service
+
+[Timer]
+OnActiveSec=15
+OnUnitActiveSec=15
+AccuracySec=1
+
+[Install]
+WantedBy=bloodbox-network.service
