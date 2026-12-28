@@ -11,6 +11,7 @@ use axum::http::{Request, StatusCode, header};
 use bloodbox::api::{ApiKey, router};
 use bloodbox::fake::FakeOrchestrator;
 use bloodbox::orchestrator::{Orchestrator, Stream, VmError, VmSpec};
+use bloodbox::outbound::Rules;
 use bloodbox::sandboxes::{Limits, Sandboxes};
 use bloodbox::store::{Move, Sandbox, Snapshot, State, Store};
 use http_body_util::BodyExt;
@@ -68,7 +69,7 @@ impl Orchestrator for Backend {
         let alive = self.fake.list().await?;
         let pausing = self.pause_after_list.lock().unwrap().take();
         if let Some((store, id)) = pausing {
-            store.begin_pause(id.clone(), 9).await.unwrap();
+            store.begin_pause(id.clone(), 9, None).await.unwrap();
             self.fake.pause(&id).await?;
             let paused = store.finish_pause(id, State::Pausing, String::new());
             assert!(paused.await.unwrap().is_some());
@@ -377,7 +378,7 @@ async fn a_crash_while_saving_is_cleaned_up() {
     // This one was completely saved before the crash, and the next one was not.
     let (saved, lost) = (server.create().await, server.create().await);
     for id in [&saved, &lost] {
-        let moved = server.store.begin_pause(id.clone(), 2).await.unwrap();
+        let moved = server.store.begin_pause(id.clone(), 2, None).await.unwrap();
         assert_eq!(moved, Move::Moved);
     }
     server.backend.fake.pause(&saved).await.unwrap();
@@ -460,4 +461,82 @@ async fn a_lost_answer_is_explained() {
         };
         assert_eq!(tokio::join!(command, other).0, code);
     }
+}
+
+#[tokio::test]
+async fn a_sandbox_can_be_paused_instead_of_deleted_when_its_time_is_up() {
+    let server = Server::new();
+    let made: Sandbox = server
+        .ok("POST", "/sandboxes", r#"{"pause_on_timeout":true}"#)
+        .await;
+    assert!(made.pause_on_timeout);
+    // Created sandboxes can't be over already, so this makes the records directly.
+    for id in ["paused", "kept"] {
+        let over = Sandbox {
+            id: id.into(),
+            state: State::Starting,
+            expires_at: "2026-01-01T00:00:00Z".into(),
+            ..made.clone()
+        };
+        server.store.insert(vec![over], LIMITS).await.unwrap();
+        server.store.finish_start(id.into(), Ok(())).await.unwrap();
+        let spec = VmSpec {
+            id: id.into(),
+            image: "default".into(),
+            cpus: 1,
+            memory_mb: 512,
+            internet: true,
+            snapshot: None,
+            last_use: false,
+            rules: Rules::default(),
+        };
+        server.backend.fake.start(&spec).await.unwrap();
+        // An extension at the last moment counts.
+        let early = Some("2025-12-31T23:59:59Z".to_owned());
+        let moved = server.store.begin_pause(id.into(), 9, early).await.unwrap();
+        assert_eq!(moved, Move::WrongState);
+        // Clean-up must leave it alone.
+        server.sandboxes.clean_up().await.unwrap();
+        assert_eq!(server.state(id).await, State::Running);
+
+        let disk_full = id == "kept";
+        server.backend.disk_full.store(disk_full, Ordering::Relaxed);
+        server.sandboxes.pause_expired().await.unwrap();
+    }
+    assert_eq!(server.state("paused").await, State::Paused);
+    // It could not be saved, so it goes on for a while instead of being lost.
+    let kept = server.store.get("kept".into()).await.unwrap().unwrap();
+    assert_eq!(kept.state, State::Running);
+    assert!(kept.expires_at.as_str() > "2026-12-01");
+    assert_eq!(server.state(&made.id).await, State::Running);
+}
+
+#[tokio::test]
+async fn only_a_sandbox_that_may_be_saved_outlives_its_time() {
+    let server = Server::new();
+    let made: Sandbox = server
+        .ok("POST", "/sandboxes", r#"{"pause_on_timeout":true}"#)
+        .await;
+    for (id, reason) in [
+        ("crashed", "the VM stopped"),
+        ("saved", "the sandbox stopped while it was being paused"),
+        ("crash", "the server stopped while this was being paused"),
+    ] {
+        let over = Sandbox {
+            id: id.into(),
+            state: State::Starting,
+            expires_at: "2026-01-01T00:00:00Z".into(),
+            ..made.clone()
+        };
+        server.store.insert(vec![over], LIMITS).await.unwrap();
+        let failed = server.store.finish_start(id.into(), Err(reason.into()));
+        failed.await.unwrap();
+    }
+    let fake = &server.backend.fake;
+    fake.snapshot(&made.id, "saved").await.unwrap();
+    server.sandboxes.clean_up().await.unwrap();
+    assert!(server.store.get("crashed".into()).await.unwrap().is_none());
+    assert_eq!(server.state("crash").await, State::Failed);
+    // The clean-up found the save, so nothing is lost.
+    assert_eq!(server.state("saved").await, State::Paused);
 }

@@ -4,7 +4,10 @@ use time::OffsetDateTime;
 
 use crate::orchestrator::{Orchestrator, VmError};
 use crate::sandboxes::{Error, Inner, Sandboxes, timestamp};
-use crate::store::{Sandbox, State};
+use crate::store::{CRASHED_WHILE_PAUSING, Sandbox, State};
+
+/// How long a sandbox goes on if it could not be paused when its time was up.
+const PAUSE_AGAIN_MINUTES: u32 = 5;
 
 impl<O: Orchestrator> Sandboxes<O> {
     /// Makes the records and the real VMs agree again, and deletes expired sandboxes. Runs when the
@@ -32,9 +35,10 @@ impl<O: Orchestrator> Sandboxes<O> {
             // Read it now that nothing else can start or stop it. An older answer could be from before
             // the sandbox finished starting.
             let state = store.get(id.clone()).await?.map(|found| found.state);
-            // Never a paused one: it may have been paused since the VMs were listed, and stopping it would
-            // delete what was saved.
-            if matches!(state, None | Some(State::Starting | State::Failed)) {
+            // Never one that was saved since the VMs were listed, because stopping it would delete that.
+            if matches!(state, None | Some(State::Starting | State::Failed))
+                && !orchestrator.saved().await?.contains(id)
+            {
                 // One stuck VM must not hold up the rest. The next run tries it again.
                 if let Err(VmError(reason)) = orchestrator.stop(id).await {
                     eprintln!("bloodbox: could not stop sandbox {id}: {reason}");
@@ -50,6 +54,41 @@ impl<O: Orchestrator> Sandboxes<O> {
                 match self.delete(&sandbox.id).await {
                     Ok(()) | Err(Error::Conflict { .. }) => {}
                     Err(error) => eprintln!("bloodbox: {error}"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Pauses the sandboxes whose time is up and that should be kept. Saving takes a while, so this isn't part
+    /// of the clean-up that has to end before the server starts.
+    ///
+    /// # Errors
+    /// Fails if the database can't be used.
+    pub async fn pause_expired(&self) -> Result<(), Error> {
+        let store = &self.0.store;
+        for Sandbox { id, .. } in store.list().await? {
+            // Read it again, because its time may have been extended while others were saved.
+            let Some(found) = store.get(id.clone()).await? else {
+                continue;
+            };
+            let now = timestamp(OffsetDateTime::now_utc())?;
+            let is_over = !found.expires_at.is_empty() && found.expires_at <= now;
+            if found.state != State::Running || !found.pause_on_timeout || !is_over {
+                continue;
+            }
+            match self.pause_if_over(&id, Some(now)).await {
+                // Something else is using it, or its time was just extended. The next run tries it again.
+                Ok(_) | Err(Error::Conflict { .. }) => {}
+                Err(error) => {
+                    eprintln!(
+                        "bloodbox: could not pause sandbox {id} when its time was up: {error}"
+                    );
+                    // It keeps running, because deleting it would lose what's inside.
+                    match self.extend(&id, PAUSE_AGAIN_MINUTES).await {
+                        Ok(_) | Err(Error::Conflict { .. } | Error::NotFound(_)) => {}
+                        Err(error) => return Err(error),
+                    }
                 }
             }
         }
@@ -91,7 +130,7 @@ impl<O: Orchestrator> Sandboxes<O> {
                 return Ok(());
             }
             State::Starting => "the server stopped while this was starting",
-            State::Pausing => "the server stopped while this was being paused",
+            State::Pausing => CRASHED_WHILE_PAUSING,
             State::Paused => "what was saved is missing",
             _ => "the sandbox stopped unexpectedly",
         };

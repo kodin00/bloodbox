@@ -7,7 +7,7 @@ use crate::sandboxes::{
     DEFAULT_TIMEOUT_MINUTES, Error, Fork, Inner, NewSnapshot, Sandboxes, expiry, invalid, no_room,
     random_hex, timestamp, validate_name, validate_timeout, vm_spec, wrong_state,
 };
-use crate::store::{Move, Sandbox, Snapshot, State};
+use crate::store::{Move, STOPPED_WHILE_PAUSING, Sandbox, Snapshot, State};
 
 impl<O: Orchestrator> Sandboxes<O> {
     /// Saves a running sandbox with its memory and frees its CPUs and memory. It doesn't expire until
@@ -16,14 +16,23 @@ impl<O: Orchestrator> Sandboxes<O> {
     /// # Errors
     /// Fails if the sandbox isn't running, too much is saved already, or it can't be saved.
     pub async fn pause(&self, id: &str) -> Result<Sandbox, Error> {
+        self.pause_if_over(id, None).await
+    }
+
+    /// With `over_at`, only if its time was up then.
+    pub(crate) async fn pause_if_over(
+        &self,
+        id: &str,
+        over_at: Option<String>,
+    ) -> Result<Sandbox, Error> {
         self.need_saving("pause sandboxes")?;
         let this = self.clone();
         let id = id.to_owned();
-        self.finish_even_if_disconnected(async move { this.do_pause(id).await })
+        self.finish_even_if_disconnected(async move { this.do_pause(id, over_at).await })
             .await
     }
 
-    async fn do_pause(&self, id: String) -> Result<Sandbox, Error> {
+    async fn do_pause(&self, id: String, over_at: Option<String>) -> Result<Sandbox, Error> {
         let Inner {
             store,
             orchestrator,
@@ -31,7 +40,10 @@ impl<O: Orchestrator> Sandboxes<O> {
             ..
         } = &*self.0;
         let _busy = self.take(&id).await?;
-        match store.begin_pause(id.clone(), limits.max_saved).await? {
+        match store
+            .begin_pause(id.clone(), limits.max_saved, over_at)
+            .await?
+        {
             Move::Moved => {}
             Move::WrongState => return Err(self.why_not(&id).await),
             Move::Full(_) => return Err(Error::SaveLimitReached(limits.max_saved)),
@@ -44,8 +56,9 @@ impl<O: Orchestrator> Sandboxes<O> {
             if orchestrator.list().await?.contains(&id) {
                 store.cancel_pause(id).await?;
             } else {
-                let failure = "the sandbox stopped while it was being paused";
-                store.fail(id, State::Pausing, failure).await?;
+                store
+                    .fail(id, State::Pausing, STOPPED_WHILE_PAUSING)
+                    .await?;
             }
             return Err(Error::Backend(format!("could not pause: {reason}")));
         }

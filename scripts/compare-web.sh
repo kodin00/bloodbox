@@ -57,9 +57,11 @@ use() { # server, port, output
   form "create with a bad name" /app -d "name=Bad+Name&$new&internet=on&allow_hosts="
   form "create with a bad host" /app -d "name=&$new&internet=some&allow_hosts=%3Cb%3E"
   form "create limited" /app -d "name=&$new&internet=some&allow_hosts=*.a.com%0D%0Ab.com"
+  form "create one that is paused later" /app -d "name=later&$new&internet=on&when_over=pause"
   id=$(first sandboxes '.[0].id')
   visit "a running sandbox" "/app/sandboxes/$id"
   visit "a limited sandbox" "/app/sandboxes/$(first sandboxes '.[1].id')"
+  visit "a sandbox that is paused later" "/app/sandboxes/$(first sandboxes '.[2].id')"
   form "run a command" "/app/sandboxes/$id" --data-urlencode $'command=echo "<script>&\'"\r\nls'
   form "run nothing" "/app/sandboxes/$id" -d "command=+"
   form "start a program" "/app/sandboxes/$id/processes" --data-urlencode 'command=<b>serve</b> & wait'

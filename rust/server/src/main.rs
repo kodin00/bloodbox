@@ -147,6 +147,18 @@ async fn serve(
             }
         }
     });
+    // Saving can take minutes, and the clean-up must not wait for it.
+    let pauser = tokio::spawn({
+        let sandboxes = sandboxes.clone();
+        async move {
+            loop {
+                sleep(CLEAN_UP_EVERY).await;
+                if let Err(error) = sandboxes.pause_expired().await {
+                    eprintln!("bloodbox: clean-up: {error}");
+                }
+            }
+        }
+    });
 
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
@@ -181,6 +193,7 @@ async fn serve(
         () = signals => {}
     }
     cleaner.abort();
+    pauser.abort();
     sandboxes.finish_work().await;
     Ok(())
 }

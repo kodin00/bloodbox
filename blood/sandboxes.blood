@@ -18,6 +18,9 @@ const AGENT_GRACE_MS: u64 = 10_000
 @derive(Eq, Show)
 pub struct Problem { pub status: u16, pub code: str, pub message: str }
 
+/// How long a sandbox goes on if it could not be paused when its time was up.
+const PAUSE_AGAIN_MINUTES: u32 = 5
+
 /// Everything is optional. A snapshot already decides the image, size and internet access.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -33,6 +36,10 @@ pub struct NewSandbox {
     pub allow_hosts: Option<Vec<str>> = .None,
     /// Added to requests, so programs can use an API without seeing its key.
     pub secrets: Vec<Secret> = [],
+    /// Pauses the sandbox instead of deleting it when its time is up.
+    /// Older servers don't know this field and refuse it, so it's only sent if it's used.
+    @std.Json(omit_empty)
+    pub pause_on_timeout: Option<bool> = .None,
 }
 
 @derive(std.Json)
@@ -294,7 +301,9 @@ pub fn create_sandbox(new: NewSandbox) -> Sandbox
         internet: new.internet ?? new.allow_hosts.is_none(),
         allow_hosts: new.allow_hosts.clone() ?? [],
         secrets: [SecretName { host: s.host.clone(), header: s.header.clone() } for s in new.secrets],
+        pause_on_timeout: new.pause_on_timeout ?? false,
     }
+    if sandbox.pause_on_timeout && !Vm.can_save() { fail not_supported("pause sandboxes") }
     let snapshot = new.snapshot.clone() ?? ""
     if new.snapshot.is_some() {
         if !Vm.can_save() { fail not_supported("start from snapshots") }
@@ -382,11 +391,14 @@ pub fn extend_sandbox(id: str, minutes: u32) -> Sandbox needs { Records, std.sys
 }
 
 /// Saves a running sandbox with its memory and frees its CPUs and memory.
-pub fn pause_sandbox(id: str) -> Sandbox needs { Records, Vm, Busy, Settings } fails { Problem, RecordError, VmError } {
+pub fn pause_sandbox(id: str) -> Sandbox needs { Records, Vm, Busy, Settings } fails { Problem, RecordError, VmError } { pause_if_over(id, "")? }
+
+/// With `over_at`, only if its time was up then.
+fn pause_if_over(id: str, over_at: str) -> Sandbox needs { Records, Vm, Busy, Settings } fails { Problem, RecordError, VmError } {
     if !Vm.can_save() { fail not_supported("pause sandboxes") }
     take(id)?
     defer Busy.release(id)
-    let room = Records.begin_pause(id, Settings.limits())?
+    let room = Records.begin_pause(id, Settings.limits(), over_at)?
     if room is .WrongState { fail state_problem(get_sandbox(id)?) }
     no_room(room, Settings.limits())?
     Records.begin_save(id)
@@ -398,7 +410,7 @@ pub fn pause_sandbox(id: str) -> Sandbox needs { Records, Vm, Busy, Settings } f
             if Vm.list()?.contains(id) {
                 let _ = Records.change(id, "pausing", "running", "")?
             } else {
-                let _ = Records.change(id, "pausing", "failed", "the sandbox stopped while it was being paused")?
+                let _ = Records.change(id, "pausing", "failed", STOPPED_WHILE_PAUSING)?
             }
             fail backend("could not pause: $reason")
         }
@@ -584,10 +596,9 @@ pub fn clean_up() needs { Records, Vm, Busy, std.sys.Clock, std.sys.Stdio } fail
     for id in alive {
         if Busy.take(id) {
             defer Busy.release(id)
-            // Never a paused one: it may have been paused since the VMs were listed, and stopping it would
-            // delete what was saved.
             let state = match Records.find(id)? { .Some(found) => found.state, .None => "" }
-            if state == "" || state == "starting" || state == "failed" {
+            // Never one that was saved since the VMs were listed, because stopping it would delete that.
+            if (state == "" || state == "starting" || state == "failed") && !Vm.saved()?.contains(id) {
                 // One stuck VM must not hold up the rest. The next run tries it again.
                 Vm.stop(id) catch { VmError { reason } => std.sys.Stdio.eprintln("bloodbox: could not stop sandbox $id: $reason") }
             }
@@ -623,6 +634,29 @@ pub fn clean_up() needs { Records, Vm, Busy, std.sys.Clock, std.sys.Stdio } fail
     }
 }
 
+/// Pauses the sandboxes whose time is up and that should be kept. Saving takes a while, so this isn't part of
+/// the clean-up that has to end before the server starts.
+pub fn pause_expired() needs { Records, Vm, Busy, Settings, std.sys.Clock, std.sys.Stdio } fails { RecordError, VmError } {
+    for listed in Records.list()? {
+        // Read it again, because its time may have been extended while others were saved.
+        let .Some(found) = Records.find(listed.id)? else { continue }
+        let checked_at = now()
+        let is_over = !found.expires_at.is_empty() && found.expires_at <= checked_at
+        if found.state != "running" || !found.pause_on_timeout || !is_over { continue }
+        let problem = try { let _ = pause_if_over(found.id, checked_at)?; "" } catch {
+            // Something else is using it, or its time was just extended. The next run looks again.
+            Problem { status, code, message } => if status == 409 && code != "save_limit_reached" { "" } else { message },
+            VmError { reason } => reason,
+            RecordError { cause } => fail RecordError { cause },
+        }
+        if !problem.is_empty() {
+            std.sys.Stdio.eprintln("bloodbox: could not pause sandbox ${found.id} when its time was up: $problem")
+            // It keeps running, because deleting it would lose what's inside.
+            let _ = Records.extend(found.id, in_minutes(PAUSE_AGAIN_MINUTES))?
+        }
+    }
+}
+
 /// Fixes a record that doesn't fit what really exists. Nothing else can change this sandbox now, but it may
 /// have changed since the lists were made, so anything suspicious is checked again.
 fn correct_record(id: str, alive: Vec<str>, saved: Vec<str>) needs { Records, Vm } fails { RecordError, VmError } {
@@ -644,7 +678,7 @@ fn correct_record(id: str, alive: Vec<str>, saved: Vec<str>) needs { Records, Vm
             // Only a crash leaves these behind. If everything was saved, nothing is lost.
             if is_saved { let _ = Records.finish_pause(id, found.state, "")? }
             else if found.state == "starting" { let _ = Records.change(id, "starting", "failed", "the server stopped while this was starting")? }
-            else if found.state == "pausing" { let _ = Records.change(id, "pausing", "failed", "the server stopped while this was being paused")? }
+            else if found.state == "pausing" { let _ = Records.change(id, "pausing", "failed", CRASHED_WHILE_PAUSING)? }
         },
         _ => {},
     }
