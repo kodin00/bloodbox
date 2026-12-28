@@ -160,6 +160,8 @@ Never forward port 8080 directly. The API key would cross the internet unencrypt
 
 Change `/etc/bloodbox/bloodbox.env`, then run
 `sudo systemctl restart bloodbox-network bloodbox`. **A restart stops all running sandboxes.** Paused ones stay.
+If a sandbox is being saved, the restart waits for it, for up to 15 minutes. Don't end the server by force then, or that
+sandbox is lost.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -189,7 +191,9 @@ they were promised. With 16 GB and a ratio of 1.5, bloodbox promises up to 24 GB
   becomes `failed` and its files are lost. The server itself is protected.
 - **Disk** isn't limited by a setting. Each sandbox can grow to 4 GB, so keep
   `4 GB x BLOODBOX_MAX_SANDBOXES` free. Each paused sandbox or snapshot takes up to its memory plus its
-  disk. Saving is refused if it would leave less than 1 GB free.
+  disk. Saving is refused if it would leave less than 1 GB free. Resuming needs that
+  1 GB and the sandbox's memory too, in case it fails and has to be saved again. If there's less, the sandbox
+  stays paused, so free some space and try again.
 
 Pausing idle sandboxes frees all of their CPU and memory, so it's the safest way to fit more on a server.
 

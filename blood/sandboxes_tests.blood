@@ -65,6 +65,57 @@ test "a crash while saving loses only what wasn't saved" {
     }
 }
 
+test "a sandbox that goes on after a refused pause is kept" {
+    provide { std.sys.Host, Records.Sqlite(""), Vm.Fake, Busy.Memory, Settings.Fixed(SMALL, "http://preview.localhost:8080", "") } {
+        let id = made()?
+        // It was refused, and then the record could not be changed back.
+        assert Records.begin_pause(id, SMALL, "")? == .Free
+        clean_up()?
+        assert state_of(id)? == "running"
+        assert std.text.from_utf8_lossy(read_file(id, "/work/mark")?) == id
+    }
+}
+
+test "clean-up doesn't trust old lists" {
+    provide { std.sys.Host, Records.Sqlite(""), Vm.Fake, Busy.Memory, Settings.Fixed(SMALL, "http://preview.localhost:8080", "") } {
+        let (resumed, saved, ended) = (made()?, made()?, made()?)
+        for id in [resumed.clone(), saved.clone(), ended.clone()] { assert Records.begin_pause(id, Limits { max_saved: 3, ..SMALL }, "")? == .Free }
+        Vm.pause(saved)?
+        Vm.stop(ended)?
+        // When the lists were made, the first was still saved, and the others still ran.
+        correct_record(resumed, [], [resumed.clone()])?
+        correct_record(saved, [saved.clone()], [])?
+        correct_record(ended, [ended.clone()], [])?
+        assert state_of(resumed)? == "running"
+        assert state_of(saved)? == "paused"
+        assert state_of(ended)? == "failed"
+    }
+}
+
+test "a resumed sandbox is kept if its record can't be changed" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, Records.Sqlite("/test.db"), Vm.Fake, Busy.Memory, Settings.Fixed(SMALL, "http://preview.localhost:8080", "") } {
+        let (id, other) = (made()?, made()?)
+        let _ = pause_sandbox(id)?
+        // Only one sandbox can be `running` now, so the last step of resuming fails.
+        let db = bsqlite.Database.open_rw("/test.db")?
+        let limited = try db.exec("CREATE UNIQUE INDEX one ON sandboxes(state) WHERE state = 'running'")
+        bsqlite.Database.close(move db)
+        let _ = limited?
+        let resumed = try { let _ = resume_sandbox(id, .None)?; "ok" } catch { RecordError { .. } => "not recorded", _ => "other" }
+        assert resumed == "not recorded"
+        assert Vm.list()?.contains(id)
+        // A create that never finished has nothing to lose.
+        let _ = Records.insert([Sandbox { id: "new" }], [], SMALL)?
+        Vm.start(VmSpec { id: "new" })?
+        delete_sandbox(other)?
+        clean_up()?
+        assert state_of(id)? == "running"
+        assert std.text.from_utf8_lossy(read_file(id, "/work/mark")?) == id
+        assert state_of("new")? == "failed"
+        assert !Vm.list()?.contains("new")
+    }
+}
+
 test "clean-up notices crashed sandboxes, leftovers and lost saves" {
     provide { std.sys.Host, Records.Sqlite(""), Vm.Fake, Busy.Memory, Settings.Fixed(SMALL, "http://preview.localhost:8080", "") } {
         let (crashed, paused) = (made()?, made()?)

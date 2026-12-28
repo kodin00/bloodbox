@@ -2,6 +2,7 @@
 
 //! Pausing, snapshots and forks.
 
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -15,8 +16,10 @@ use bloodbox::outbound::Rules;
 use bloodbox::sandboxes::{Limits, Sandboxes};
 use bloodbox::store::{Move, Sandbox, Snapshot, State, Store};
 use http_body_util::BodyExt;
+use rusqlite::Connection;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tower::ServiceExt;
 
@@ -28,6 +31,9 @@ const LIMITS: Limits = Limits {
     min_free_memory_mb: 0,
     max_saved: 2,
 };
+
+/// Something that happens at a bad moment.
+type Surprise = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// The fake backend, with switches to make it fail.
 #[derive(Clone, Default)]
@@ -41,6 +47,8 @@ struct Backend {
     dies: Arc<AtomicBool>,
     /// Pauses this sandbox right after the VMs were listed, like a client at a bad moment.
     pause_after_list: Arc<Mutex<Option<(Store, String)>>>,
+    /// The last one of these happens right after the saves were listed.
+    after_saved: Arc<Mutex<Vec<Surprise>>>,
     /// How many more sandboxes can start.
     starts_left: Arc<Mutex<Option<u32>>>,
     /// Never answers, and ends the connection once it's told to.
@@ -110,10 +118,45 @@ impl Orchestrator for Backend {
         self.fake.snapshot(id, snapshot).await
     }
     async fn saved(&self) -> Result<Vec<String>, VmError> {
-        self.fake.saved().await
+        let saved = self.fake.saved().await?;
+        let surprise = self.after_saved.lock().unwrap().pop();
+        if let Some(surprise) = surprise {
+            surprise.await;
+        }
+        Ok(saved)
     }
     async fn delete_saved(&self, id: &str) -> Result<(), VmError> {
         self.fake.delete_saved(id).await
+    }
+}
+
+fn spec(id: &str) -> VmSpec {
+    VmSpec {
+        id: id.into(),
+        image: "default".into(),
+        cpus: 1,
+        memory_mb: 512,
+        internet: true,
+        snapshot: None,
+        last_use: false,
+        rules: Rules::default(),
+    }
+}
+
+/// A second connection to the database of a server, and the folder that it's in.
+#[derive(Clone)]
+struct Database(Arc<(Mutex<Connection>, TempDir)>);
+
+impl Database {
+    /// Does something while the results of pauses and resumes can't be written, as if the disk was full.
+    async fn while_broken<T>(&self, work: impl Future<Output = T>) -> T {
+        let run = |sql| self.0.0.lock().unwrap().execute_batch(sql).unwrap();
+        run("CREATE TRIGGER broken BEFORE UPDATE ON sandboxes
+             WHEN NEW.state NOT IN ('starting', 'pausing')
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END");
+        let done = work.await;
+        run("DROP TRIGGER broken");
+        done
     }
 }
 
@@ -126,7 +169,19 @@ struct Server {
 
 impl Server {
     fn new() -> Self {
-        let (store, backend) = (Store::in_memory().unwrap(), Backend::default());
+        Self::with_store(Store::in_memory().unwrap())
+    }
+
+    fn with_database() -> (Self, Database) {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("test.db");
+        let server = Self::with_store(Store::open(&path).unwrap());
+        let connection = Connection::open(path).unwrap();
+        (server, Database(Arc::new((Mutex::new(connection), folder))))
+    }
+
+    fn with_store(store: Store) -> Self {
+        let backend = Backend::default();
         let sandboxes = Sandboxes::new(store.clone(), backend.clone(), LIMITS);
         let api = router(
             sandboxes.clone(),
@@ -417,6 +472,95 @@ async fn a_sandbox_that_is_paused_during_clean_up_is_kept() {
 }
 
 #[tokio::test]
+async fn a_sandbox_goes_on_if_its_refused_pause_could_not_be_recorded() {
+    let (server, database) = Server::with_database();
+    let id = server.create().await;
+    let before = server.store.get(id.clone()).await.unwrap();
+    server.backend.disk_full.store(true, Ordering::Relaxed);
+    let pause = format!("/sandboxes/{id}/pause");
+    let refused = database.while_broken(server.refused("POST", &pause, ""));
+    assert_eq!(refused.await, "internal");
+    assert_eq!(server.state(&id).await, State::Pausing);
+    // As long as the database doesn't work, nothing happens to the sandbox.
+    let cleaned = database.while_broken(server.sandboxes.clean_up()).await;
+    assert!(cleaned.is_err());
+
+    server.sandboxes.clean_up().await.unwrap();
+    assert_eq!(server.store.get(id.clone()).await.unwrap(), before);
+    assert_eq!(server.mark(&id).await, id);
+}
+
+#[tokio::test]
+async fn a_resumed_sandbox_goes_on_if_that_could_not_be_recorded() {
+    let (server, database) = Server::with_database();
+    let id = server.create().await;
+    let path = format!("/sandboxes/{id}");
+    let _: Sandbox = server.ok("POST", &format!("{path}/pause"), "").await;
+    let resume = format!("{path}/resume");
+    let refused = database.while_broken(server.refused("POST", &resume, ""));
+    assert_eq!(refused.await, "internal");
+    let left = server.store.get(id.clone()).await.unwrap().unwrap();
+    assert_eq!(left.state, State::Starting);
+    // A create that never finished has the same record, but nobody was told about it.
+    let half = Sandbox {
+        id: "half".into(),
+        ..left
+    };
+    server.store.insert(vec![half], LIMITS).await.unwrap();
+    server.backend.fake.start(&spec("half")).await.unwrap();
+
+    server.sandboxes.clean_up().await.unwrap();
+    assert_eq!(server.state(&id).await, State::Running);
+    assert_eq!(server.mark(&id).await, id);
+    assert_eq!(server.state("half").await, State::Failed);
+    assert_eq!(server.backend.list().await.unwrap(), [id]);
+}
+
+/// Clean-up lists everything first, so each of these happens when its lists are already old.
+#[tokio::test]
+async fn a_result_that_is_lost_during_clean_up_loses_no_files() {
+    let (server, database) = Server::with_database();
+    let id = server.create().await;
+    let surprise = |pause: bool, resume: bool| -> Surprise {
+        let (sandboxes, database, id) = (server.sandboxes.clone(), database.clone(), id.clone());
+        Box::pin(async move {
+            if pause && resume {
+                sandboxes.pause(&id).await.unwrap();
+            } else if pause {
+                let paused = database.while_broken(sandboxes.pause(&id)).await;
+                assert!(paused.is_err());
+            }
+            if resume {
+                let resumed = database.while_broken(sandboxes.resume(&id, None)).await;
+                assert!(resumed.is_err());
+            }
+        })
+    };
+    let surprises = |all| *server.backend.after_saved.lock().unwrap() = all;
+
+    // It's still in the list of VMs, but now it's saved.
+    surprises(vec![surprise(true, false)]);
+    server.sandboxes.clean_up().await.unwrap();
+    assert_eq!(server.state(&id).await, State::Paused);
+
+    // It's still in the list of saves, but now it runs.
+    surprises(vec![surprise(false, true)]);
+    server.sandboxes.clean_up().await.unwrap();
+    assert_eq!(server.state(&id).await, State::Running);
+    assert_eq!(server.mark(&id).await, id);
+
+    // Its record was already checked. Correcting the next one lists the saves again.
+    let other = server.create().await;
+    server.store.begin_pause(other, 9, None).await.unwrap();
+    surprises(vec![surprise(true, true), Box::pin(async {})]);
+    for state in [State::Starting, State::Running] {
+        server.sandboxes.clean_up().await.unwrap();
+        assert_eq!(server.state(&id).await, state);
+    }
+    assert_eq!(server.mark(&id).await, id);
+}
+
+#[tokio::test]
 async fn records_of_lost_files_are_corrected() {
     let server = Server::new();
     let (id, other) = (server.create().await, server.create().await);
@@ -480,17 +624,7 @@ async fn a_sandbox_can_be_paused_instead_of_deleted_when_its_time_is_up() {
         };
         server.store.insert(vec![over], LIMITS).await.unwrap();
         server.store.finish_start(id.into(), Ok(())).await.unwrap();
-        let spec = VmSpec {
-            id: id.into(),
-            image: "default".into(),
-            cpus: 1,
-            memory_mb: 512,
-            internet: true,
-            snapshot: None,
-            last_use: false,
-            rules: Rules::default(),
-        };
-        server.backend.fake.start(&spec).await.unwrap();
+        server.backend.fake.start(&spec(id)).await.unwrap();
         // An extension at the last moment counts.
         let early = Some("2025-12-31T23:59:59Z".to_owned());
         let moved = server.store.begin_pause(id.into(), 9, early).await.unwrap();

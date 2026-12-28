@@ -50,6 +50,8 @@ fn new_vms() -> std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>> {
 
 fn new_saving() -> std.sync.Shared<std.sync.Mutex<u8>> { std.sync.Shared.new_mutex<u8>(0u8) }
 
+fn nothing_reserved() -> std.sync.Shared<std.sync.Mutex<u64>> { std.sync.Shared.new_mutex<u64>(0u64) }
+
 fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
 
 fn rename(from: str, to: str) needs { std.sys.Fs } fails { VmError } {
@@ -184,15 +186,25 @@ fn disk_mb(path: str) -> u64 needs { std.sys.Process } fails { VmError } {
     blocks * 512 / 1_048_576
 }
 
-/// Refuses if the disk could fill up, because running sandboxes write to it too.
-fn check_disk_space(data: str, needed_mb: u64) needs { std.sys.Process } fails { VmError } {
+fn free_disk_mb(data: str) -> u64 needs { std.sys.Process } fails { VmError } {
     let sizes = run_tool("stat", ["-f", "-c", "%a %S", data.clone()], 10)?.trim().split(" ")
     let blocks = std.num.parse_u64(sizes.get_cloned(0) ?? "") catch { _ => fail VmError { reason: "free space: unknown" } }
     let size = std.num.parse_u64(sizes.get_cloned(1) ?? "") catch { _ => fail VmError { reason: "free space: unknown" } }
-    if blocks / 256 * size / 4096 < needed_mb + KEEP_FREE_DISK_MB {
-        fail VmError { reason: "not enough free disk space: this needs $needed_mb MB" }
-    }
+    blocks / 256 * size / 4096
 }
+
+/// Refuses if the disk could fill up, because running sandboxes write to it too. What a running copy has
+/// already written counts twice, so this can only refuse too early. Whoever reserves space has to release it.
+fn reserve_space(reserved: std.sync.Shared<std.sync.Mutex<u64>>, data: str, needed_mb: u64) needs { std.sys.Process } fails { VmError } {
+    std.sync.Shared.with_mutex(reserved, { mut all =>
+        if free_disk_mb(data)? < all + needed_mb + KEEP_FREE_DISK_MB {
+            fail VmError { reason: "not enough free disk space: this needs $needed_mb MB" }
+        }
+        all += needed_mb
+    })
+}
+
+fn release_space(reserved: std.sync.Shared<std.sync.Mutex<u64>>, mb: u64) { std.sync.Shared.with_mutex(reserved, { mut all => all -= mb }) }
 
 /// Shares the saved memory with a new VM. The VM never changes these files, and they stay until nobody uses
 /// them, so the saved folder can be deleted while the VM runs.
@@ -212,6 +224,11 @@ fn forget_process(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>,
     std.sync.Shared.with_mutex(vms, { mut all =>
         if all.get_cloned(id) is .Some(vm) { all.insert(id.clone(), RunningVm { pid: 0, ..vm }) }
     })
+}
+
+/// How much disk space the memory of a running sandbox needs.
+fn memory_of(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, id: str) -> u64 {
+    std.sync.Shared.with_mutex(vms, { mut all => match all.get_cloned(id) { .Some(vm) => vm.memory_mb.to_u64(), .None => 0 } })
 }
 
 /// Also collects a VM that has ended, so its process ID can't be mistaken for it later.
@@ -404,7 +421,7 @@ fn offer_proxy(folder: str, spec: VmSpec) needs { std.sys.Net, std.sys.Poll, std
     if answer.reply.kind != "written" { fail VmError { reason: "proxy in the sandbox: ${answer.reply.message}" } }
 }
 
-fn boot(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, data: str, spec: VmSpec, slot: u32)
+fn boot(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, reserved: std.sync.Shared<std.sync.Mutex<u64>>, data: str, spec: VmSpec, slot: u32)
     needs { Children, Proxies, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { VmError }
 {
     let folder = "$data/vms/${spec.id}"
@@ -413,8 +430,11 @@ fn boot(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, data: str
     let source = if spec.snapshot.is_empty() { "$data/images/${spec.image}.ext4" } else { "$data/saved/${spec.snapshot}/$DISK" }
     if spec.last_use { rename(source, "$folder/$DISK")? }
     else {
-        check_disk_space(data, disk_mb(source)?)?
-        copy_disk(source, "$folder/$DISK")?
+        let needed = disk_mb(source)?
+        reserve_space(reserved, data, needed)?
+        let copied = try copy_disk(source, "$folder/$DISK")
+        release_space(reserved, needed)
+        copied?
     }
     if spec.snapshot.is_empty() {
         std.sys.write_text("$folder/config.json", vm_config("$data/vmlinux", spec, slot)) catch { e => fail io_failed("VM config", e) }
@@ -521,11 +541,10 @@ fn pause_into(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, dat
     rename(part, "$data/saved/$id")?
 }
 
+/// The caller has reserved space for the memory.
 fn save_and_end(vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>>, data: str, id: str)
     needs { Children, Proxies, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { VmError }
 {
-    let memory = std.sync.Shared.with_mutex(vms, { mut all => match all.get_cloned(id) { .Some(vm) => vm.memory_mb.to_u64(), .None => 0 } })
-    check_disk_space(data, memory)?
     let part = "$data/saved/$id.part"
     std.sys.Fs.create_dir_mode(part, 0o700) catch { e => fail io_failed("saved folder", e) }
     let paused = try pause_into(vms, data, id, part)
@@ -577,12 +596,14 @@ pub layer Vm.Firecracker(folder: str, slots: u32): Vm
 {
     let data: str = prepare_firecracker(folder)?
     let vms: std.sync.Shared<std.sync.Mutex<std.Map<str, RunningVm>>> = new_vms()
-    /// Held while saving, so two saves can't both count on the same free disk space.
+    /// Held while saving, because each save keeps the disk busy.
     let saving: std.sync.Shared<std.sync.Mutex<u8>> = new_saving()
+    /// How many MB the copies and saves that are running now may still write.
+    let reserved: std.sync.Shared<std.sync.Mutex<u64>> = nothing_reserved()
 
     fn start(spec: VmSpec) fails { VmError } {
         let slot = take_slot(vms, spec, slots)?
-        let booted = try boot(vms, data, spec, slot)
+        let booted = try boot(vms, reserved, data, spec, slot)
         if move booted is .Err(e) {
             end_process(vms, spec.id)
             forget_vm(vms, data, spec.id)?
@@ -621,10 +642,19 @@ pub layer Vm.Firecracker(folder: str, slots: u32): Vm
 
     fn pause(id: str) fails { VmError } {
         check_setup("$data/vms/$id")?
-        std.sync.Shared.with_mutex(saving, { mut _held => save_and_end(vms, data, id)? })
+        std.sync.Shared.with_mutex(saving, { mut _held =>
+            let memory = memory_of(vms, id)
+            reserve_space(reserved, data, memory)?
+            defer release_space(reserved, memory)
+            save_and_end(vms, data, id)?
+        })
     }
 
     fn resume(spec: VmSpec) fails { VmError } {
+        // If it can't go on, it has to be saved again. Without space for that, its files would be lost.
+        let memory = spec.memory_mb.to_u64()
+        reserve_space(reserved, data, memory)?
+        defer release_space(reserved, memory)
         let slot = take_slot(vms, spec, slots)?
         let (running, saved) = ("$data/vms/${spec.id}", "$data/saved/${spec.id}")
         let loaded = try resume_into(vms, data, spec, slot)
@@ -647,14 +677,17 @@ pub layer Vm.Firecracker(folder: str, slots: u32): Vm
             }
             fail e
         }
-        remove_folder(saved)?
+        // The sandbox runs, so this is no reason to give it up. Without its disk, the rest can't be used by
+        // mistake, and it's removed at the next pause or when the sandbox is deleted.
+        remove_folder(saved) catch { VmError { reason } => std.sys.Stdio.eprintln("bloodbox: could not delete what was saved: $reason") }
     }
 
     fn snapshot(id: str, saved_as: str) fails { VmError } {
         check_setup("$data/vms/$id")?
         std.sync.Shared.with_mutex(saving, { mut _held =>
-            let memory = std.sync.Shared.with_mutex(vms, { mut all => match all.get_cloned(id) { .Some(vm) => vm.memory_mb.to_u64(), .None => 0 } })
-            check_disk_space(data, memory + disk_mb("$data/vms/$id/$DISK")?)?
+            let needed = memory_of(vms, id) + disk_mb("$data/vms/$id/$DISK")?
+            reserve_space(reserved, data, needed)?
+            defer release_space(reserved, needed)
             let part = "$data/saved/$saved_as.part"
             std.sys.Fs.create_dir_mode(part, 0o700) catch { e => fail io_failed("saved folder", e) }
             let saved = try snapshot_into(vms, data, id, part)

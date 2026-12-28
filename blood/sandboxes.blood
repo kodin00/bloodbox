@@ -343,7 +343,7 @@ pub fn create_sandbox(new: NewSandbox) -> Sandbox
     get_sandbox(sandbox.id)?
 }
 
-/// If the record can't say that the VM runs, the VM must not stay behind.
+/// If the record can't say that a new VM runs, the VM must not stay behind.
 fn finish_start(id: str) needs { Records, Vm, std.sys.Stdio } fails { Problem, RecordError } {
     let saved = try Records.change(id, "starting", "running", "")
     if saved is .Ok(true) { return }
@@ -446,7 +446,8 @@ pub fn resume_sandbox(id: str, timeout_minutes: Option<u32>) -> Sandbox
         },
         RecordError { cause } => fail RecordError { cause },
     }
-    finish_start(id)?
+    // If this fails, clean-up tries it again. Stopping the VM would delete its files.
+    if !Records.change(id, "starting", "running", "")? { fail internal("sandbox $id changed while resuming") }
     get_sandbox(id)?
 }
 
@@ -597,8 +598,10 @@ pub fn clean_up() needs { Records, Vm, Busy, std.sys.Clock, std.sys.Stdio } fail
         if Busy.take(id) {
             defer Busy.release(id)
             let state = match Records.find(id)? { .Some(found) => found.state, .None => "" }
+            // A resumed one has files to lose, and the next run corrects its record.
+            let is_unknown = state == "" || state == "failed" || (state == "starting" && !Records.was_resumed(id))
             // Never one that was saved since the VMs were listed, because stopping it would delete that.
-            if (state == "" || state == "starting" || state == "failed") && !Vm.saved()?.contains(id) {
+            if is_unknown && !Vm.saved()?.contains(id) {
                 // One stuck VM must not hold up the rest. The next run tries it again.
                 Vm.stop(id) catch { VmError { reason } => std.sys.Stdio.eprintln("bloodbox: could not stop sandbox $id: $reason") }
             }
@@ -661,7 +664,6 @@ pub fn pause_expired() needs { Records, Vm, Busy, Settings, std.sys.Clock, std.s
 /// have changed since the lists were made, so anything suspicious is checked again.
 fn correct_record(id: str, alive: Vec<str>, saved: Vec<str>) needs { Records, Vm } fails { RecordError, VmError } {
     let .Some(found) = Records.find(id)? else { return }
-    let is_saved = saved.contains(id)
     match found.state {
         "running" => {
             if !alive.contains(id) && !Vm.list()?.contains(id) {
@@ -670,13 +672,16 @@ fn correct_record(id: str, alive: Vec<str>, saved: Vec<str>) needs { Records, Vm
         },
         "paused" => {
             // Another backend may have saved it.
-            if Vm.can_save() && !is_saved && !Vm.saved()?.contains(id) {
+            if Vm.can_save() && !saved.contains(id) && !Vm.saved()?.contains(id) {
                 let _ = Records.change(id, "paused", "failed", "what was saved is missing")?
             }
         },
         "starting" | "pausing" | "failed" => {
-            // Only a crash leaves these behind. If everything was saved, nothing is lost.
-            if is_saved { let _ = Records.finish_pause(id, found.state, "")? }
+            // Only a crash leaves these behind, or a record that could not be changed. If everything was saved,
+            // nothing is lost.
+            let is_kept = found.state == "pausing" || (found.state == "starting" && Records.was_resumed(id))
+            if Vm.saved()?.contains(id) { let _ = Records.finish_pause(id, found.state, "")? }
+            else if is_kept && Vm.list()?.contains(id) { let _ = Records.change(id, found.state, "running", "")? }
             else if found.state == "starting" { let _ = Records.change(id, "starting", "failed", "the server stopped while this was starting")? }
             else if found.state == "pausing" { let _ = Records.change(id, "pausing", "failed", CRASHED_WHILE_PAUSING)? }
         },
