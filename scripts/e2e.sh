@@ -36,6 +36,8 @@ wait_for() { # ID, state
 remove_created() {
   while read -r id; do status DELETE "/sandboxes/$id" >/dev/null; done <"$work/created"
 }
+# Both versions use this name, but each has its own label.
+containers() { docker ps -aq --filter name='^bloodbox-'; }
 clean_up() {
   remove_created
   if [ -n "${web:-}" ]; then kill "$web" 2>/dev/null || true; fi
@@ -51,6 +53,7 @@ started=$(date +%s%N)
 first=$(create '{"name":"first"}')
 echo "      the first sandbox was ready after $((($(date +%s%N) - started) / 1000000)) ms"
 second=$(create '{"name":"second"}')
+if [ "$backend" = docker ]; then check "each sandbox is a container" 2 "$(containers | wc -l)"; fi
 
 check "a command runs" $'hello\nexit 0' "$(run "$first" 'echo hello')"
 check "an exit code is returned" "exit 3" "$(run "$first" 'exit 3')"
@@ -131,8 +134,6 @@ if [ "$backend" = firecracker ]; then
   check "the test web server works" 200 "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://$gateway:9123/")"
   check "a sandbox can't reach the server" blocked "$(reach "$first" "http://$gateway:9123/")"
   check "nor through its other address" blocked "$(reach "$first" "http://$own:9123/")"
-  kill "$web"
-  web=
   check "a sandbox can't reach cloud metadata" blocked "$(reach "$first" http://169.254.169.254/)"
   run "$second" 'nohup python3 -m http.server 9124 >/dev/null 2>&1 & sleep 1' >/dev/null
   check "a sandbox can reach itself" reached "$(reach "$second" "http://$(address "$second"):9124/")"
@@ -147,7 +148,7 @@ class Count(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         Count.seen += 1
         self.send_response(200); self.end_headers(); self.wfile.write(str(Count.seen).encode())
-http.server.HTTPServer(('127.0.0.1', 9125), Count).serve_forever()
+http.server.HTTPServer(('0.0.0.0', 9125), Count).serve_forever()
 CODE
 nohup python3 count.py >/dev/null 2>&1 & sleep 1" >/dev/null
   count() { run "$1" 'curl -s -m 5 http://127.0.0.1:9125/; echo' | head -1; }
@@ -183,7 +184,10 @@ nohup python3 count.py >/dev/null 2>&1 & sleep 1" >/dev/null
   check "its clock is right" right "$(clock "$base")"
   check "it can reach the internet" reached "$(reach "$base" https://example.com)"
   check "it has a new address" different "$([ "$(address "$base")" = "$(address "$other")" ] && echo same || echo different)"
-  check "it still can't reach the server" blocked "$(reach "$base" "http://$own:22/")"
+  check "the test web server still works" 200 "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://$own:9123/")"
+  check "it still can't reach the server" blocked "$(reach "$base" "http://$own:9123/")"
+  kill "$web"
+  web=
   status DELETE "/sandboxes/$other" >/dev/null
 
   copies=$(api POST "/sandboxes/$base/fork" -d '{"count":2}')
@@ -195,6 +199,7 @@ nohup python3 count.py >/dev/null 2>&1 & sleep 1" >/dev/null
   run "$one" 'echo one >only-here' >/dev/null
   check "forks don't share files" "exit 1" "$(run "$two" 'test -e only-here')"
   check "forks can reach the internet" "reached reached" "$(reach "$one" https://example.com) $(reach "$two" https://example.com)"
+  check "a fork can reach itself" reached "$(reach "$two" "http://$(address "$two"):9125/")"
   check "forks can't reach each other" blocked "$(reach "$one" "http://$(address "$two"):9125/")"
   random() { run "$1" 'head -c 16 /dev/urandom | od -An -tx1' | head -1; }
   check "forks have their own random numbers" different "$([ "$(random "$one")" = "$(random "$two")" ] && echo same || echo different)"
@@ -267,6 +272,6 @@ if [ "$backend" = firecracker ]; then
   check "no VM is left" "" "$(pgrep -x firecracker || true)"
   check "no disk is left" "" "$(find /var/lib/bloodbox/vms /var/lib/bloodbox/saved -mindepth 1)"
 else
-  check "no container is left" "" "$(docker ps -aq --filter label=bloodbox)"
+  check "no container is left" "" "$(containers)"
 fi
 exit "$failed"
