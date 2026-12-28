@@ -78,7 +78,8 @@ check "a starting sandbox can't be deleted" still_starting "$(call DELETE /v1/sa
 "$server" >"$work/second" 2>&1 &
 second=$!
 for _ in $(seq 30); do kill -0 "$second" 2>/dev/null || break; sleep 0.1; done
-if kill "$second" 2>/dev/null; then echo "it kept running" >>"$work/second"; fi
+# Replaces its output, because it could also print the wanted message and go on.
+if kill "$second" 2>/dev/null; then echo "it kept running" >"$work/second"; fi
 check "a second copy refuses to start" "could not listen on port $port" "$(cat "$work/second")"
 check "a second copy changes nothing" starting "$(state crash)"
 
@@ -121,7 +122,8 @@ check "but never shortened" "$later" "$(filter=.expires_at json POST "$one/exten
 same "a program starts" '{"id":1,"command":"serve","running":false,"exit_code":0}' "$(json POST "$one/processes" '{"command":"serve"}')"
 same "programs are listed" '[{"id":1,"command":"serve","running":false,"exit_code":0}]' "$(json GET "$one/processes")"
 same "its output is read from an offset" '{"id":1,"command":"serve","running":false,"exit_code":0,"output":"serve\n","offset":6,"next_offset":12}' "$(json GET "$one/processes/1?offset=6&wait_seconds=1")"
-check "its output can be followed" 'fake: serve' "$(curl -s -m 10 -H "Authorization: Bearer $key" "$url$one/processes/1/follow" || echo " but it did not end")"
+followed=$(curl -s -m 10 -H "Authorization: Bearer $key" "$url$one/processes/1/follow") || followed="it did not end"
+check "its output can be followed" 'fake: serve' "$followed"
 check "following a missing program" 404 "$(call GET "$one/processes/9/follow")"
 same "it can be stopped" '{"id":1,"command":"serve","running":false,"exit_code":0}' "$(json DELETE "$one/processes/1")"
 check "a missing program" 404 "$(call GET "$one/processes/9")"
