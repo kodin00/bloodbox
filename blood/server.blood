@@ -11,8 +11,6 @@ const UPLOAD_TIMEOUT_MS: u64 = 600_000
 const SEND_TIMEOUT_MS: u64 = 60_000
 const CLEAN_UP_SECONDS: i64 = 15
 
-fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
-
 fn date() -> [u8; 37] needs { std.sys.Clock } { http.date_header(std.sys.Clock.wall()) }
 
 /// Reads one whole request, of which the client already sent `rx`. Returns `.None` if the client left or sent
