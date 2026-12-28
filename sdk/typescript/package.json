@@ -11,7 +11,9 @@
   "scripts": {
     "build": "tsc",
     "prepare": "tsc",
-    "test": "tsc && node --test dist/test/*.test.js"
+    "lint": "tsc --noEmit",
+    "test": "tsc && node --test dist/test/*.test.js",
+    "test:unit": "tsc && node --test dist/test/unit.test.js"
   },
   "devDependencies": { "@types/node": "24.10.1", "typescript": "5.9.3" }
 }

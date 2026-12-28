@@ -76,7 +76,8 @@ class Server:
                     sys.exit(f"port {PORT} is already in use")
             settings = {"BLOODBOX_API_KEY": KEY, "BLOODBOX_PORT": str(PORT), "BLOODBOX_DB": f"{self.folder}/test.db",
                         "BLOODBOX_BACKEND": "fake", "BLOODBOX_MIN_FREE_MEMORY_MB": "0"}
-            self.process = subprocess.Popen([sys.argv[1]], env={**os.environ, **settings}, stderr=open(f"{self.folder}/log", "ab"))
+            with open(f"{self.folder}/log", "ab") as log:
+                self.process = subprocess.Popen([sys.argv[1]], env={**os.environ, **settings}, stderr=log)
         for _ in range(300):
             try:
                 if call("GET", "/server", timeout=2)[0] == 200:
@@ -87,7 +88,7 @@ class Server:
 
     def pid(self):
         if INSTALLED:
-            shown = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", "bloodbox"], capture_output=True, text=True)
+            shown = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", "bloodbox"], capture_output=True, text=True, check=False)
             return int(shown.stdout)
         return self.process.pid
 
@@ -101,7 +102,7 @@ class Server:
     def use(self):
         """Its memory in MB and its open files."""
         pid = self.pid()
-        memory = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout
+        memory = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True, check=False).stdout
         try:
             files = len(os.listdir(f"/proc/{pid}/fd"))
         except OSError:
@@ -221,7 +222,7 @@ def delete_all(when):
         problems.append(f"{when}: something is still counted: {info['used']}")
     if INSTALLED:
         time.sleep(1)
-        running = subprocess.run(["pgrep", "-xc", "firecracker"], capture_output=True, text=True).stdout.strip()
+        running = subprocess.run(["pgrep", "-xc", "firecracker"], capture_output=True, text=True, check=False).stdout.strip()
         folders = os.listdir("/var/lib/bloodbox/vms") + os.listdir("/var/lib/bloodbox/saved")
         if running != "0" or folders:
             problems.append(f"{when}: left behind: {running} microVMs and {folders}")

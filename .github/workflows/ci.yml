@@ -6,6 +6,81 @@ on:
 permissions:
   contents: read
 jobs:
+  # Quick answers. These three need no server, and don't wait for the jobs below.
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      ACTIONLINT_VERSION: 1.7.12
+      ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+      RUFF_VERSION: 0.17.8
+      RUFF_SHA256: eb8f0373b712c82e328f85665d1db98ca3442c7e3a7bf6ba64bc9cbaaf94d5d5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install actionlint and ruff
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o actionlint.tar.gz "https://github.com/rhysd/actionlint/releases/download/v$ACTIONLINT_VERSION/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSL --retry 3 -o ruff.tar.gz "https://github.com/astral-sh/ruff/releases/download/$RUFF_VERSION/ruff-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$ACTIONLINT_SHA256  actionlint.tar.gz" | sha256sum -c -
+          echo "$RUFF_SHA256  ruff.tar.gz" | sha256sum -c -
+          mkdir lint-tools
+          tar xzf actionlint.tar.gz -C lint-tools actionlint
+          tar xzf ruff.tar.gz -C lint-tools --strip-components=1
+          echo "$RUNNER_TEMP/lint-tools" >> "$GITHUB_PATH"
+      # Every check runs, even if one before it failed.
+      - run: actionlint
+        if: ${{ !cancelled() }}
+      - run: shellcheck --severity=warning scripts/*.sh sdk/*.sh deploy/*.sh deploy/bloodbox-init blood/*.sh
+        if: ${{ !cancelled() }}
+      - run: ruff check
+        if: ${{ !cancelled() }}
+      - run: node --check rust/server/src/assets/terminal.js
+        if: ${{ !cancelled() }}
+      # TypeScript's own checks for unused and unreachable code are on in tsconfig.json.
+      - run: npm ci --ignore-scripts --no-audit --no-fund && npm run lint
+        if: ${{ !cancelled() }}
+        working-directory: sdk/typescript
+  lint-blood:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: blood
+    env:
+      BLOOD_VERSION: 0.0.25
+      BLOOD_SHA256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          file="blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$file" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$file"
+          echo "$BLOOD_SHA256  $RUNNER_TEMP/$file" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/blood"
+          tar xzf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP/blood"
+          dirname "$(find "$RUNNER_TEMP/blood" -name blood -type f -perm -u+x | head -1)" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      # Fails on warnings and on code that nothing uses, and only prints advice. blood-lint.json turns off the two
+      # rules against `catch { _ => ... }`, because this code uses it on purpose, for a default or to clean up. That
+      # file can't have comments.
+      - run: blood lint --dead
+  sdk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest tests.test_unit
+        working-directory: sdk/python
+      - run: npm ci --ignore-scripts --no-audit --no-fund && npm run test:unit
+        if: ${{ !cancelled() }}
+        working-directory: sdk/typescript
   blood:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

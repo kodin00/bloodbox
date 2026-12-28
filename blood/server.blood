@@ -16,8 +16,6 @@ const STRANGER_TIMEOUT_MS: u64 = 10_000
 const DRAIN_MS: u64 = 1_000
 const CLEAN_UP_SECONDS: i64 = 15
 
-fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
-
 fn date() -> [u8; 37] needs { std.sys.Clock } { http.date_header(std.sys.Clock.wall()) }
 
 /// Reads the body into `req`, up to `whole` bytes with the head. Returns false if the client left or was too slow.

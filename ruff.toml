@@ -1,0 +1,6 @@
+# For `ruff check`, with ruff's default rules. CI pins the version, because they change between versions.
+target-version = "py310"
+
+[lint]
+# `typing.Self` needs Python 3.11, and the SDK works with 3.10.
+ignore = ["PYI034"]

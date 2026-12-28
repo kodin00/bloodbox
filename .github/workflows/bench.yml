@@ -59,7 +59,8 @@ jobs:
           df -hT /var/lib | tail -1; df -hT /var/lib/bloodbox 2>/dev/null | tail -1
           for version in ${{ matrix.first == 'rust' && 'rust blood' || 'blood rust' }}; do
             sudo BLOODBOX_SERVER="out/$version" BLOODBOX_AGENT_BINARY="out/$version-agent" deploy/install.sh >/dev/null 2>&1
-            export BLOODBOX_API_KEY=$(sudo sed -n 's/^BLOODBOX_API_KEY=//p' /etc/bloodbox/bloodbox.env)
+            BLOODBOX_API_KEY=$(sudo sed -n 's/^BLOODBOX_API_KEY=//p' /etc/bloodbox/bloodbox.env)
+            export BLOODBOX_API_KEY
             echo "=== $version"
             sudo --preserve-env=BLOODBOX_API_KEY scripts/bench.py 30
           done

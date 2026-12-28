@@ -62,7 +62,8 @@ jobs:
           tar xzf bloodbox-linux-x86_64.tar.gz
           cd bloodbox-linux-x86_64
           sudo ./deploy/install.sh
-          export BLOODBOX_API_KEY=$(sudo sed -n 's/^BLOODBOX_API_KEY=//p' /etc/bloodbox/bloodbox.env)
+          BLOODBOX_API_KEY=$(sudo sed -n 's/^BLOODBOX_API_KEY=//p' /etc/bloodbox/bloodbox.env)
+          export BLOODBOX_API_KEY
           id=$(bloodbox create --name hello)
           [ "$(bloodbox exec "$id" python3 -c 'print(6 * 7)')" = 42 ]
           bloodbox rm "$id"
