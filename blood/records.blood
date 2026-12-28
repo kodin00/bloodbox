@@ -118,6 +118,9 @@ pub shareable service Records {
     /// With `over_at`, only if its time was up then, so an extension at the last moment counts.
     fn begin_pause(id: str, limits: Limits, over_at: str) -> Room fails { RecordError }
     fn begin_resume(id: str, expires_at: str, limits: Limits) -> Room fails { RecordError }
+    /// Whether it was resumed since the server started. If it's starting, it isn't new and has files to lose.
+    /// This isn't stored, because no VM outlives the server.
+    fn was_resumed(id: str) -> bool
     /// A paused sandbox doesn't expire.
     fn finish_pause(id: str, from: str, reason: str) -> bool fails { RecordError }
     /// Never makes a sandbox expire sooner. Returns false if it isn't running.
@@ -337,6 +340,9 @@ pub layer Records.Sqlite(path: str): Records needs { std.sys.Fs } fails { bsqlit
     fn end_save(id: str) { std.sync.Shared.with_mutex(counts, { mut all => all.insert(id.clone(), (all.get_cloned(id) ?? 1) + 1) }) }
     fn saves(id: str) -> u64 { std.sync.Shared.with_mutex(counts, { mut all => all.get_cloned(id) ?? 0 }) }
 
+    let resumed: std.sync.Shared<std.sync.Mutex<std.Set<str>>> = no_ids()
+    fn was_resumed(id: str) -> bool { std.sync.Shared.with_mutex(resumed, { mut all => all.contains(id) }) }
+
     fn insert(all: Vec<Sandbox>, secrets: Vec<Secret>, limits: Limits) -> Room fails { RecordError } {
         try {
             std.sync.Shared.with_mutex(lock, { mut db => insert_all(mut db, all, secrets, limits)? })
@@ -400,7 +406,9 @@ pub layer Records.Sqlite(path: str): Records needs { std.sys.Fs } fails { bsqlit
 
     fn begin_resume(id: str, expires_at: str, limits: Limits) -> Room fails { RecordError } {
         try {
-            std.sync.Shared.with_mutex(lock, { mut db => move_to_starting(mut db, id, expires_at, limits)? })
+            let room = std.sync.Shared.with_mutex(lock, { mut db => move_to_starting(mut db, id, expires_at, limits)? })
+            if room is .Free { std.sync.Shared.with_mutex(resumed, { mut all => let _ = all.insert(id.clone()) }) }
+            room
         } catch { e => fail broken(e) }
     }
 
@@ -431,6 +439,7 @@ pub layer Records.Sqlite(path: str): Records needs { std.sys.Fs } fails { bsqlit
 
     fn remove(id: str) fails { RecordError } {
         std.sync.Shared.with_mutex(counts, { mut all => let _ = all.remove(id) })
+        std.sync.Shared.with_mutex(resumed, { mut all => let _ = all.remove(id) })
         try {
             std.sync.Shared.with_mutex(lock, { mut db => remove_with_links(mut db, id)? })
         } catch { e => fail broken(e) }
