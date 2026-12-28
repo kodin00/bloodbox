@@ -677,7 +677,9 @@ pub layer Vm.Firecracker(folder: str, slots: u32): Vm
             }
             fail e
         }
-        remove_folder(saved)?
+        // The sandbox runs, so this is no reason to give it up. Without its disk, the rest can't be used by
+        // mistake, and it's removed at the next pause or when the sandbox is deleted.
+        remove_folder(saved) catch { VmError { reason } => std.sys.Stdio.eprintln("bloodbox: could not delete what was saved: $reason") }
     }
 
     fn snapshot(id: str, saved_as: str) fails { VmError } {
