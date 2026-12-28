@@ -29,10 +29,10 @@ code reviewers catch, miss or get wrong on the same pull requests.
 | Server (`rust/server`) | API, website, key check, limits, records, and starting and stopping sandboxes |
 | Backends (`firecracker.rs`, `docker.rs`) | Run the sandboxes. Five functions each, and five more for saving. |
 | Agent (`rust/agent`) | Runs commands and handles files inside each sandbox |
-| Network script (`deploy/network.sh`) | Sets up network devices and firewall rules as root, once per boot |
+| Network script (`deploy/network.sh`) | Sets up network devices and firewall rules as root when the server boots, and again if something removes the rules |
 
 **One server process, without root.** An earlier plan had a separate process with root access for the
-VMs. Setting up the network once at boot made that unnecessary, so nothing that faces the web has root.
+VMs. Setting up the network outside of the server made that unnecessary, so nothing that faces the web has root.
 
 **One agent for all backends.** The server sends the agent one request per connection: over vsock to a
 microVM, or through `docker exec` to a container. After some requests, the connection then carries a
@@ -147,6 +147,10 @@ If memory still runs out, Linux stops a sandbox before it stops the server.
 - Email ports (25, 465 and 587) are blocked.
 - Bandwidth and new connections are limited per sandbox.
 - Nothing can connect in to a sandbox, except through a link that the admin makes for one port.
+- Other programs on the server can remove these rules. A root timer checks every 15 seconds that they are there. If
+  not, it loads them again, and running sandboxes go on. If that fails, it stops bloodbox and all running sandboxes.
+- A reload of `nftables.service` loads the rules again right away. If it's stopped or restarted, bloodbox stops first,
+  because all rules are gone for a moment.
 
 ## Security
 

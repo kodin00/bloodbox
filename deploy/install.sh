@@ -71,7 +71,7 @@ for path in "$data/images" "$data/vmlinux"; do
   [ ! -e "$path" ] || [ "$(stat -c %u "$path")" = 0 ] || fail "$path doesn't belong to root. Find out why, then remove it and run this again."
 done
 install -m 755 "$server" /usr/local/bin/bloodbox
-install -m 755 "$root/deploy/network.sh" /usr/local/lib/bloodbox/network.sh
+install -m 755 "$root/deploy/network.sh" "$root/deploy/check-network.sh" /usr/local/lib/bloodbox/
 download "$kernel_base/$arch/$kernel" "$kernel_sha" "$work/vmlinux"
 install -T -m 644 "$work/vmlinux" "$data/vmlinux"
 
@@ -94,9 +94,9 @@ fi
 echo 'KERNEL=="kvm", GROUP="kvm", MODE="0660"' >/etc/udev/rules.d/99-bloodbox-kvm.rules
 udevadm control --reload && udevadm trigger --name-match=kvm && udevadm settle
 
-install -m 644 "$root/deploy/bloodbox.service" "$root/deploy/bloodbox-network.service" /etc/systemd/system/
+install -m 644 "$root"/deploy/bloodbox*.service "$root"/deploy/bloodbox*.timer /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --quiet bloodbox-network bloodbox
+systemctl enable --quiet bloodbox-network bloodbox-network-check.timer bloodbox
 systemctl restart bloodbox-network bloodbox
 
 port=$(sed -n 's/^BLOODBOX_PORT=//p' /etc/bloodbox/bloodbox.env | tail -1)
