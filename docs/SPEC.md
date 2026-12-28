@@ -154,6 +154,9 @@ If memory still runs out, Linux stops a sandbox before it stops the server.
   doesn't start without one.
 - The server listens on `127.0.0.1` only. Caddy or nginx handles TLS in front of it.
 - Commands run as a normal user inside the microVM.
+- The kernel and the images belong to root. The server's user can add files to the data folder, but it can't change,
+  move or replace these two.
+- An image isn't trusted while it's built. Its files are written inside its own folder, wherever its links lead.
 - Signing in to the control panel sets a random session cookie that scripts can't read. Forms from other
   websites are refused, and so are terminal connections from them.
 

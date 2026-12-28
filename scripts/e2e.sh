@@ -265,6 +265,7 @@ remove_created
 check "every sandbox is gone" 0 "$(api GET /sandboxes | jq length)"
 if [ "$backend" = firecracker ]; then
   check "no VM is left" "" "$(pgrep -x firecracker || true)"
+  check "the server can't replace the kernel or the images" "root bloodbox 1770" "$(stat -c '%U %G %a' /var/lib/bloodbox)"
   check "no disk is left" "" "$(find /var/lib/bloodbox/vms /var/lib/bloodbox/saved -mindepth 1)"
 else
   check "no container is left" "" "$(docker ps -aq --filter label=bloodbox)"

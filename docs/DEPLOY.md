@@ -224,6 +224,7 @@ Restart the server afterwards to remove the network devices. If you [made a disk
 |---|---|
 | `/dev/kvm is missing` | Turn on virtualization in the BIOS, or nested virtualization at your cloud provider |
 | `the VM stopped while booting` | The message ends with the VM's last output. Check that there's free memory and disk. |
+| The installer says that `images` or `vmlinux` is a link, or doesn't belong to root | Only root should be able to change these. If you moved one to another disk, mount it there instead of using a link. If you didn't change anything, find out what did before you go on. |
 | `the server doesn't have enough free memory left` | Delete sandboxes, or lower `BLOODBOX_MIN_FREE_MEMORY_MB` |
 | Sandboxes have no internet | `systemctl status bloodbox-network`, and check that no other firewall blocks forwarded traffic |
 

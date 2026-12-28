@@ -18,10 +18,12 @@ docker build --tag "bloodbox:$name" "$folder"
 [ $# -gt 2 ] || exit 0
 
 agent=$3
-out=$4
+out=$(realpath -ms "$4") # Without a slash at the end, which would hide a link.
+[ ! -L "$out" ] || { echo "$out is a link. Use the folder that it leads to." >&2; exit 1; }
 work=$(mktemp -d)
 container=
-trap '[ -z "$container" ] || docker rm --force "$container" >/dev/null; rm -rf "$work"' EXIT
+new=
+trap '[ -z "$container" ] || docker rm --force "$container" >/dev/null; rm -rf "$work" ${new:+"$new"}' EXIT
 
 mkdir "$work/root"
 container=$(docker create "bloodbox:$name")
@@ -61,7 +63,8 @@ truncate -s "${DISK_MB:-4096}M" "$work/disk.ext4"
 mkfs.ext4 -q -F -m 0 -d "$work/root" "$work/disk.ext4"
 mkdir -p "$out"
 # Renaming is atomic, so a sandbox never starts from half an image.
-cp --sparse=always "$work/disk.ext4" "$out/.$name.tmp"
-chmod 644 "$out/.$name.tmp"
-mv "$out/.$name.tmp" "$out/$name.ext4"
+new=$(mktemp "$out/.$name.XXXXXXXXXX")
+cp --sparse=always "$work/disk.ext4" "$new"
+chmod 644 "$new"
+mv -T "$new" "$out/$name.ext4"
 echo "built $out/$name.ext4"

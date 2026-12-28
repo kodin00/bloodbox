@@ -67,9 +67,9 @@ esac
 DOCKER
 chmod +x "$work/bin/docker"
 echo agent >"$work/agent"
-build() { # prints whether it worked
+build() { # [end of the output path]; prints whether it worked
   if IMAGE=$work/image DISK_MB=16 PATH=$work/bin:$PATH \
-    timeout 20 "$deploy/build-image.sh" test "$work" "$work/agent" "$work/out" >"$work/log" 2>&1; then echo built; else echo refused; fi
+    timeout 20 "$deploy/build-image.sh" test "$work" "$work/agent" "$work/out${1:-}" >"$work/log" 2>&1; then echo built; else echo refused; fi
 }
 inside() { debugfs -R "cat $1" "$work/out/test.ext4" 2>/dev/null; }
 
@@ -87,5 +87,21 @@ check "so is the image's ENV" "export GREETING='hello'" "$(inside /private/etc/b
 check "and the agent" agent "$(inside /opt/bin/bloodbox-agent)"
 check "also through two links" "$(cat "$deploy/bloodbox-init")" "$(inside /opt/bin/bloodbox-init)"
 check "nothing outside has changed" "$untouched" "$(outside)"
+
+start
+ln -s "$work/outside/marker" "$work/out/.test.tmp"
+ln -s "$work/outside" "$work/out/test.ext4"
+check "links in the output folder don't stop a build" built "$(build)"
+check "the image replaces one with its name" "regular file" "$(stat -c %F "$work/out/test.ext4")"
+check "none of them is followed" "$untouched" "$(outside)"
+check "no other file is left there" ".test.tmp test.ext4" "$(find "$work/out" -mindepth 1 -printf '%f\n' | sort | xargs)"
+
+start
+rmdir "$work/out"
+ln -s "$work/outside" "$work/out"
+for end in "" / /.; do
+  check "an output folder that is a link is refused ('$end' at the end)" refused "$(build "$end")"
+  check "and nothing is written there" "$untouched" "$(outside)"
+done
 
 exit "$failed"
