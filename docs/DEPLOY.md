@@ -159,6 +159,8 @@ Never forward port 8080 directly. The API key would cross the internet unencrypt
 
 Change `/etc/bloodbox/bloodbox.env`, then run
 `sudo systemctl restart bloodbox-network bloodbox`. **A restart stops all running sandboxes.** Paused ones stay.
+If a sandbox is being saved, the restart waits for it, for up to 15 minutes. Don't end the server by force then, or that
+sandbox is lost.
 
 | Setting | Default | Meaning |
 |---|---|---|

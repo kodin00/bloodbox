@@ -47,7 +47,8 @@ A sandbox that can't start, or that crashes, becomes `failed` and keeps its reas
 
 - The record is saved before the VM starts, so a crash can't leave a VM that nobody knows about.
 - A sandbox that is starting can't be deleted. Otherwise its VM could be lost.
-- Creates and deletes finish even if the client disconnects or the server is asked to stop.
+- Creates, deletes and saves finish even if the client disconnects or the server is asked to stop. systemd waits
+  15 minutes for that, which is enough for one slow save.
 - If a delete fails, the record stays `stopping` and deletion is tried again.
 
 ### Pausing, snapshots and forks

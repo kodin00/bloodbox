@@ -1327,6 +1327,19 @@ mod tests {
         Ok(())
     }
 
+    /// Otherwise systemd ends the server in the middle of a save, and the sandbox is lost.
+    #[test]
+    fn stopping_the_service_waits_for_a_slow_save() {
+        let service = include_str!("../../../deploy/bloodbox.service");
+        let seconds = service
+            .lines()
+            .find_map(|line| line.strip_prefix("TimeoutStopSec=")?.parse().ok());
+        let limit = seconds.map(Duration::from_secs);
+        // Freezing the VM, writing its memory, copying its disk for a snapshot, and digging holes.
+        let slowest = REQUEST_TIMEOUT + SAVE_TIMEOUT + COPY_TIMEOUT + SAVE_TIMEOUT;
+        assert!(limit > Some(slowest), "{limit:?} is less than {slowest:?}");
+    }
+
     #[test]
     fn a_crash_never_loses_a_complete_save() -> io::Result<()> {
         let data = tempfile::tempdir()?;

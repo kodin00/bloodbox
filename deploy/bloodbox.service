@@ -14,8 +14,9 @@ WorkingDirectory=/var/lib/bloodbox
 ExecStart=/usr/local/bin/bloodbox
 Restart=on-failure
 RestartSec=2
-# Running creates and deletes finish before the server stops.
-TimeoutStopSec=90
+# Running creates, deletes and saves finish before the server stops. A slow save can take more than 10 minutes, and
+# ending it early would lose the sandbox (see SAVE_TIMEOUT in firecracker.rs).
+TimeoutStopSec=900
 KillMode=mixed
 
 # Every connection needs a few.
