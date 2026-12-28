@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest import mock
 
 from bloodbox import Bloodbox, BloodboxError, Secret, Snapshot
-from bloodbox.mcp import TOOLS, TYPES, VERSIONS, answer, serve
+from bloodbox.mcp import TOOLS, TYPES, VERSIONS, answer, main, serve
 
 SANDBOX = {"id": "s1", "name": "demo", "state": "running", "reason": "", "expires_at": ""}
 SNAPSHOT = {
@@ -228,11 +228,34 @@ class Agent(unittest.TestCase):
         ), [])
 
     def test_malformed_input_is_answered_and_the_next_message_still_works(self) -> None:
-        for line, code in (("{", -32700), ("5", -32600), ("null", -32600), ("[]", -32600), ('{"id": 1}', -32600)):
-            with self.subTest(line):
+        cases = (("{", -32700), ("[" * 200_000, -32700), ("5", -32600), ("null", -32600), ("[]", -32600), ('{"id": 1}', -32600))
+        for line, code in cases:
+            with self.subTest(line[:10]):
                 bad, good = self.talk(line + '\n{"jsonrpc": "2.0", "id": 2, "method": "ping"}\n')
                 self.assertEqual((bad["id"], bad["error"]["code"]), (None, code))
                 self.assertEqual(good, {"jsonrpc": "2.0", "id": 2, "result": {}})
+
+    def test_messages_are_utf_8_whatever_the_locale_is(self) -> None:
+        sent = b'{"id": "\xff", "method": "ping"}\n' + '{"id": "é", "method": "ping"}\n'.encode()
+        for encoding in ("utf-8", "latin-1", "utf-16"):
+            with self.subTest(encoding):
+                sink = io.BytesIO()
+                source, output = io.TextIOWrapper(io.BytesIO(sent), encoding), io.TextIOWrapper(sink, encoding)
+                settings = mock.patch.dict(os.environ, {"BLOODBOX_URL": "", "BLOODBOX_API_KEY": "key"})
+                with settings, mock.patch("sys.stdin", source), mock.patch("sys.stdout", output):
+                    main()
+                bad, good = [json.loads(line) for line in sink.getvalue().decode().splitlines()]
+                self.assertEqual((bad["id"], bad["error"]["code"]), (None, -32700))
+                self.assertEqual(good, {"jsonrpc": "2.0", "id": "é", "result": {}})
+
+    def test_arguments_can_be_left_out_but_have_to_be_an_object(self) -> None:
+        with stub((200, [])) as server:
+            client = Bloodbox(server.url, "key")
+            for wrong in ([], "", 0, False, None, [1]):
+                with self.subTest(wrong):
+                    self.assertEqual(self.ask("tools/call", client, name="list_sandboxes", arguments=wrong)["error"]["code"], -32602)
+            self.assertEqual(server.asked, [])
+            self.assertFalse(self.ask("tools/call", client, name="list_sandboxes")["result"]["isError"])
 
     def test_wrong_arguments_are_tool_errors_that_name_the_mistake(self) -> None:
         self.assertEqual(self.use(self.nowhere, "read_file", path="/a", mode="r"), ("missing: ['sandbox_id'], unknown: ['mode']", True))

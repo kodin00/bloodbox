@@ -129,7 +129,7 @@ export class Bloodbox {
   readonly #key: string;
 
   constructor({ url, apiKey }: Connection = {}) {
-    this.#url = (url ?? process.env["BLOODBOX_URL"] ?? "http://127.0.0.1:8080").replace(/\/+$/, "");
+    this.#url = (url || process.env["BLOODBOX_URL"] || "http://127.0.0.1:8080").replace(/\/+$/, "");
     const key = apiKey ?? process.env["BLOODBOX_API_KEY"];
     if (!key) throw new Error("pass apiKey or set BLOODBOX_API_KEY");
     const { protocol, hostname } = new URL(this.#url);

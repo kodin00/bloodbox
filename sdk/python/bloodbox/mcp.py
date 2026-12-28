@@ -160,7 +160,7 @@ def answer(server: Bloodbox, message: Any) -> dict[str, Any] | None:
             for name, (text, properties, required, _) in TOOLS.items()
         ]}
     elif method == "tools/call" and isinstance(params.get("name"), str) and params["name"] in TOOLS:
-        args = params.get("arguments") or {}
+        args = params.get("arguments", {})
         if not isinstance(args, dict):
             return {"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32602, "message": "arguments has to be an object"}}
         result = _call(server, params["name"], args)
@@ -175,6 +175,8 @@ def serve(server: Bloodbox, source: TextIO, sink: TextIO) -> None:
         if not line.strip():
             continue
         try:
+            # Bytes that aren't UTF-8 became surrogates, and this refuses them.
+            line.encode()
             message = json.loads(line)
             reply: Any
             if isinstance(message, list) and message:
@@ -182,7 +184,8 @@ def serve(server: Bloodbox, source: TextIO, sink: TextIO) -> None:
                 reply = [one for one in (answer(server, each) for each in message) if one is not None] or None
             else:
                 reply = answer(server, message)
-        except ValueError:
+        # Python raises RecursionError for JSON that is nested too deeply.
+        except (ValueError, RecursionError):
             reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "not JSON"}}
         if reply is not None:
             sink.write(json.dumps(reply) + "\n")
@@ -194,6 +197,9 @@ def main() -> None:
         server = Bloodbox()
     except ValueError as error:
         sys.exit(f"bloodbox-mcp: {error}")
+    # Messages are UTF-8, whatever the locale is. An error while reading a line would end the server, so serve looks for bad bytes.
+    for stream in (sys.stdin, sys.stdout):
+        stream.reconfigure(encoding="utf-8", errors="surrogateescape")
     try:
         serve(server, sys.stdin, sys.stdout)
     except (BrokenPipeError, KeyboardInterrupt):

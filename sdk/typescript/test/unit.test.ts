@@ -1,6 +1,6 @@
 // Needs no bloodbox server. `npm run test:unit` runs only these.
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
+import http, { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 
@@ -54,6 +54,25 @@ test("a key is needed", () => {
   } finally {
     if (before !== undefined) process.env["BLOODBOX_API_KEY"] = before;
   }
+});
+
+test("an empty URL means the default", async (context) => {
+  const before = process.env["BLOODBOX_URL"];
+  const asked: string[] = [];
+  context.mock.method(http, "request", (url: URL) => {
+    asked.push(url.href);
+    throw new Error("not sent");
+  });
+  process.env["BLOODBOX_URL"] = "";
+  try {
+    for (const connection of [{ apiKey: "key" }, { url: "", apiKey: "key" }]) {
+      await assert.rejects(new Bloodbox(connection).list(), /not sent/);
+    }
+  } finally {
+    if (before === undefined) delete process.env["BLOODBOX_URL"];
+    else process.env["BLOODBOX_URL"] = before;
+  }
+  assert.deepEqual(asked, Array(2).fill("http://127.0.0.1:8080/v1/sandboxes"));
 });
 
 test("no kind of redirect is followed", async () => {
