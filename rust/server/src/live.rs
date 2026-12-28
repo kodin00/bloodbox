@@ -5,7 +5,7 @@ use std::future::ready;
 
 use axum::body::Bytes;
 use bloodbox_agent::protocol::{
-    Command, Process, Request, Response, Size, read_message, write_message,
+    Command, PROXY_PORT, Process, Request, Response, Size, read_message, write_message,
 };
 use futures_util::stream::{once, unfold};
 use futures_util::{Stream, StreamExt};
@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
 use crate::orchestrator::{self, Orchestrator};
-use crate::sandboxes::{AGENT_GRACE, Error, Sandboxes, invalid, random_hex, unexpected};
+use crate::sandboxes::{
+    AGENT_GRACE, Error, Sandboxes, invalid, random_hex, unexpected, with_proxy,
+};
 use crate::store::{Port, State};
 
 /// The longest wait for new output in one request.
@@ -48,7 +50,7 @@ impl<O: Orchestrator> Sandboxes<O> {
     pub async fn start_process(&self, id: &str, new: NewProcess) -> Result<Process, Error> {
         let command = Command {
             command: new.command,
-            env: new.env,
+            env: with_proxy(&self.running(id).await?, new.env),
             cwd: new.cwd,
             timeout_seconds: 0,
         };
@@ -160,7 +162,8 @@ impl<O: Orchestrator> Sandboxes<O> {
         id: &str,
         size: Size,
     ) -> Result<Box<dyn orchestrator::Stream>, Error> {
-        self.open(id, &Request::Terminal(size)).await
+        let env = with_proxy(&self.running(id).await?, BTreeMap::new());
+        self.open(id, &Request::Terminal { size, env }).await
     }
 
     /// Connects to a program that listens on this port in the sandbox.
@@ -184,6 +187,11 @@ impl<O: Orchestrator> Sandboxes<O> {
             return Err(invalid("invalid_port", "port must be from 1 to 65535"));
         }
         let found = self.get(id).await?;
+        let has_proxy = !found.allow_hosts.is_empty() || !found.secrets.is_empty();
+        if port == PROXY_PORT && has_proxy {
+            let message = "this port is the sandbox's own proxy, which can add secrets";
+            return Err(invalid("invalid_port", message));
+        }
         if !matches!(found.state, State::Running | State::Paused) {
             return Err(self.why_not(id).await);
         }
