@@ -68,4 +68,7 @@ servers and share them. Add it to your agent's settings:
 
 `sdk/test.sh path/to/bloodbox` starts a server with the fake backend and tests both clients and the MCP server.
 
+Without a server, `python3 -m unittest tests.test_unit` in `sdk/python` and `npm run test:unit` in `sdk/typescript`
+test what the clients and the MCP server do on their own.
+
 `sdk/real.sh` uses them with real sandboxes on a running server.

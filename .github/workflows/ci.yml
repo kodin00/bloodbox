@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 jobs:
-  # Quick answers. These need no server, and don't wait for the jobs below.
+  # Quick answers. These three need no server, and don't wait for the jobs below.
   lint:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -69,6 +69,18 @@ jobs:
       # rules against `catch { _ => ... }`, because this code uses it on purpose, for a default or to clean up. That
       # file can't have comments.
       - run: blood lint --dead
+  sdk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest tests.test_unit
+        working-directory: sdk/python
+      - run: npm ci --ignore-scripts --no-audit --no-fund && npm run test:unit
+        if: ${{ !cancelled() }}
+        working-directory: sdk/typescript
   blood:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

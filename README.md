@@ -142,6 +142,7 @@ For real microVMs, [the deploy guide](docs/DEPLOY.md#install-the-blood-version) 
 |---|---|
 | Rust | `cd rust && cargo test --workspace` |
 | Blood | `cd blood && blood pkg fetch && blood test` |
+| The SDKs | `cd sdk/python && python3 -m unittest tests.test_unit`, and `cd sdk/typescript && npm ci && npm run test:unit` |
 | Lints | `cargo clippy --workspace --all-targets` in `rust`, `blood lint --dead` in `blood`, `npm run lint` in `sdk/typescript`, and `ruff check` and `actionlint` in the top folder |
 | Either one, over HTTP | `scripts/contract.sh path/to/bloodbox` |
 | Both websites | `scripts/compare-web.sh path/to/rust/bloodbox path/to/blood/bloodbox` |
