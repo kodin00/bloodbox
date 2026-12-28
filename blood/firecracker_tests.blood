@@ -49,3 +49,47 @@ test "only a real save cuts connections" {
     assert refused == 0
     assert saved == 1
 }
+
+/// A server with this much free disk space, where every disk takes no space and no VM can start.
+layer Process.Space(free_mb: u64): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output {
+        std.sys.Output { status: .Code(0), stdout: if cmd.args.contains("-f") { "${free_mb * 256} 4096\n" } else { "0\n" }, stderr: "" }
+    }
+    fn self_path() -> str { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) { let _ = pid; let _ = sig }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { let _ = code }
+}
+
+test "two copies never count on the same space" {
+    provide { Process.Space(KEEP_FREE_DISK_MB + 1000) } {
+        let reserved = nothing_reserved()
+        // One fits, but two don't.
+        let first = try reserve_space(reserved, "/data", 600)
+        let second = try reserve_space(reserved, "/data", 600)
+        release_space(reserved, 600)
+        let third = try reserve_space(reserved, "/data", 600)
+        std.sync.Shared.release_mutex(move reserved)
+        assert first.is_ok()
+        assert second.is_err()
+        assert third.is_ok()
+    }
+}
+
+test "a sandbox stays paused if there is no space to save it again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live, std.os.Libc, Children, Proxies.Live, Process.Space(KEEP_FREE_DISK_MB + 500) } {
+        for folder in ["/dev", "/data/saved/a"] { std.sys.Fs.make_dir_all(folder)? }
+        for file in ["/dev/kvm", "/data/vmlinux", "/data/saved/a/disk.ext4", "/data/saved/a/memory", "/data/saved/a/state"] { std.sys.write_text(file, "x")? }
+        provide { Vm.Firecracker("/data", 1) } {
+            // The second try needs the only slot, so the first one can't have kept it.
+            for _ in 0..2 {
+                let refused = match try Vm.resume(VmSpec { id: "a", memory_mb: 512 }) { .Ok(_) => "", .Err(VmError { reason }) => reason }
+                assert refused.contains("not enough free disk space")
+            }
+            assert Vm.saved()? == ["a"]
+            assert Vm.list()?.is_empty()
+            assert folders_in("/data/vms")?.is_empty()
+        }
+    }
+}
