@@ -36,6 +36,8 @@ pub struct VmSpec {
     pub internet: bool,
     /// Start from this snapshot instead of the image.
     pub snapshot: Option<String>,
+    /// Nobody needs the snapshot after this start, so a backend can take its files instead of copying them.
+    pub last_use: bool,
     /// What the proxy lets through. Only used by backends where `can_filter` is true.
     pub rules: Rules,
 }
@@ -246,6 +248,10 @@ impl Orchestrator for FakeOrchestrator {
             Some(snapshot) => self.saves().get(snapshot).cloned().ok_or_else(missing)?,
             None => BTreeMap::new(),
         };
+        // Like a real backend, so that starting too much from it is noticed.
+        if let Some(snapshot) = spec.snapshot.as_ref().filter(|_| spec.last_use) {
+            self.saves().remove(snapshot);
+        }
         self.sandboxes().insert(spec.id.clone(), files);
         Ok(())
     }
