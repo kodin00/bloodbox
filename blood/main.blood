@@ -117,7 +117,9 @@ fn wait_for_end(signals: std.sys.SignalWatcher) needs { Traffic, Busy, std.sys.S
         if Traffic.is_idle() { break }
         std.sys.Clock.sleep(std.time.millis(100))
     }
-    for _ in 0..800 {
+    // A slow save can take more than 11 minutes, and ending it early would lose the sandbox. Together with the
+    // above, this stays below TimeoutStopSec in deploy/bloodbox.service.
+    for _ in 0..8700 {
         if Busy.is_idle() { break }
         std.sys.Clock.sleep(std.time.millis(100))
     }

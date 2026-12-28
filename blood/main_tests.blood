@@ -1,0 +1,18 @@
+namespace bloodbox
+
+test "stopping the server waits for one slow save" {
+    provide { std.sys.Clock.Test, std.sys.Process.Test, std.sys.Signals.Test, Traffic.Memory, Busy.Memory } {
+        let signals = std.sys.Signals.open([.Term])?
+        std.sys.Signals.Test.inject(.Term)
+        // Neither of them ever ends, so this takes as long as it can.
+        assert Traffic.enter()
+        assert Busy.take("a")
+        wait_for_end(signals)
+        signals.close() ?? ()
+        let seconds = std.sys.Clock.now() / 1_000_000_000
+        // Freezing the VM, writing its memory, copying its disk for a snapshot, and digging holes.
+        assert seconds > 10 + 300 + 60 + 300
+        // TimeoutStopSec in deploy/bloodbox.service.
+        assert seconds < 900
+    }
+}
