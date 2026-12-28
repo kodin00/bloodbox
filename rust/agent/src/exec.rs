@@ -13,22 +13,13 @@ use crate::protocol::{Command, MAX_OUTPUT_BYTES, Reply, Response};
 
 /// How long to wait for more output after the command exits. A background process it started may
 /// hold the pipes open forever.
-const OUTPUT_GRACE: Duration = Duration::from_millis(250);
+pub(crate) const OUTPUT_GRACE: Duration = Duration::from_millis(250);
 
 pub async fn run(command: Command) -> io::Result<Reply> {
-    let mut process = tokio::process::Command::new("/bin/sh");
-    process
-        .arg("-c")
-        .arg(&command.command)
-        .envs(&command.env)
-        .stdin(Stdio::null())
+    let mut child = shell(&command)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .process_group(0);
-    if let Some(cwd) = &command.cwd {
-        process.current_dir(cwd);
-    }
-    let mut child = process.spawn()?;
+        .spawn()?;
     let id = child.id();
     let stdout = Output::default();
     let stderr = Output::default();
@@ -79,9 +70,24 @@ pub async fn run(command: Command) -> io::Result<Reply> {
     })
 }
 
+/// A command in its own process group. Its output still has to go somewhere.
+pub(crate) fn shell(command: &Command) -> tokio::process::Command {
+    let mut process = tokio::process::Command::new("/bin/sh");
+    process
+        .arg("-c")
+        .arg(&command.command)
+        .envs(&command.env)
+        .stdin(Stdio::null())
+        .process_group(0);
+    if let Some(cwd) = &command.cwd {
+        process.current_dir(cwd);
+    }
+    process
+}
+
 /// Kills the command, its process group and everything it started. Some programs, like `timeout`,
 /// put their children in a group of their own.
-fn kill_all(id: u32) {
+pub(crate) fn kill_all(id: u32) {
     let pid = |id: u32| i32::try_from(id).ok().and_then(Pid::from_raw);
     let started = descendants(id);
     // Processes may have exited just now, so failing is fine.
