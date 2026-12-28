@@ -11,6 +11,7 @@ set -euo pipefail
 name=$1
 folder=$2
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/image-files.sh"
 [[ $name =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || { echo "NAME must be lowercase letters, digits and hyphens" >&2; exit 1; }
 
 docker build --tag "bloodbox:$name" "$folder"
@@ -30,12 +31,12 @@ docker run --rm --network none --user 0 --entrypoint /bin/sh "bloodbox:$name" -c
   for tool in cat hostname install ip ln mkdir mount mountpoint setpriv tini; do
     command -v "$tool" >/dev/null || { echo "the image needs $tool. Start from bloodbox:default to get everything." >&2; exit 1; }
   done'
-install -D -m 755 "$agent" "$work/root/usr/local/bin/bloodbox-agent"
-install -D -m 755 "$here/bloodbox-init" "$work/root/usr/local/sbin/bloodbox-init"
+put "$work/root" /usr/local/bin/bloodbox-agent 755 "$agent"
+put "$work/root" /usr/local/sbin/bloodbox-init 755 "$here/bloodbox-init"
 # Docker manages these files itself, so an exported image has empty ones.
-printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' >"$work/root/etc/resolv.conf"
-printf '127.0.0.1 localhost sandbox\n' >"$work/root/etc/hosts"
-echo sandbox >"$work/root/etc/hostname"
+printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' | put "$work/root" /etc/resolv.conf 644 /dev/stdin
+printf '127.0.0.1 localhost sandbox\n' | put "$work/root" /etc/hosts 644 /dev/stdin
+echo sandbox | put "$work/root" /etc/hostname 644 /dev/stdin
 
 quote() { # for sh. The dot keeps line breaks at the end, which $() would remove.
   local escaped
@@ -48,13 +49,13 @@ quote() { # for sh. The dot keeps line breaks at the end, which $() would remove
     [[ ${variable%%=*} =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
     printf 'export %s=%s\n' "${variable%%=*}" "$(quote "${variable#*=}")"
   done < <(docker image inspect --format '{{range .Config.Env}}{{print . "\x00"}}{{end}}' "bloodbox:$name")
-} >"$work/root/etc/bloodbox-env"
+} | put "$work/root" /etc/bloodbox-env 644 /dev/stdin
 {
   workdir=$(docker image inspect --format '{{.Config.WorkingDir}}' "bloodbox:$name")
   workdir=$(quote "${workdir:-/}")
   # Folders in /tmp and /run are hidden by the ones the init script mounts.
   printf '[ -d %s ] || install -d -o 1000 -g 1000 %s\ncd %s\n' "$workdir" "$workdir" "$workdir"
-} >"$work/root/etc/bloodbox-workdir"
+} | put "$work/root" /etc/bloodbox-workdir 644 /dev/stdin
 
 truncate -s "${DISK_MB:-4096}M" "$work/disk.ext4"
 mkfs.ext4 -q -F -m 0 -d "$work/root" "$work/disk.ext4"

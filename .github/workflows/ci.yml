@@ -55,6 +55,7 @@ jobs:
       - run: ../sdk/test.sh target/debug/bloodbox
       - run: ../scripts/stress.py target/debug/bloodbox 24
       - run: shellcheck --severity=warning ../scripts/*.sh ../sdk/*.sh ../deploy/*.sh ../deploy/bloodbox-init
+      - run: ../scripts/test-build-image.sh
   # Real sandboxes, with both versions of the server. GitHub's Linux runners have KVM.
   e2e:
     runs-on: ubuntu-24.04
