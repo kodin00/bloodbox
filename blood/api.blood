@@ -48,9 +48,11 @@ fn problem_response(problem: Problem) -> http.Response needs { std.sys.Stdio } {
     http.Response.error_json(problem.status, problem.code, problem.message)
 }
 
+fn body_too_large() -> Problem { Problem { status: 413, code: "invalid_body", message: "the request body couldn't be read" } }
+
 /// Reads a JSON object. No body means all defaults, if `optional`.
 fn parse<T: std.Json>(body: [u8], optional: bool) -> T fails { Problem } {
-    if body.len() > MAX_JSON_BYTES { fail Problem { status: 413, code: "invalid_body", message: "the request body couldn't be read" } }
+    if body.len() > MAX_JSON_BYTES { fail body_too_large() }
     let text = std.bytes.to_str(body) catch { _ => fail invalid("invalid_json", "the body isn't text") }
     let object = if text.is_empty() && optional { "{}" } else { text }
     if !object.trim().starts_with("{") { fail invalid("invalid_json", "the body must be a JSON object") }
@@ -193,6 +195,12 @@ fn path_parts(req: http.Request) -> Vec<str> fails { Problem } {
         parts.push(http.internal.decode_param_raw(part) catch { _ => fail bad.clone() })
     }
     parts
+}
+
+/// How large the body of a request with the key may be. Only files are large.
+fn api_body_limit(req: http.Request) -> u64 {
+    let path = path_parts(req) ?? []
+    if req.method() is .Put && path.len() == 4 && path[3] == "files" { MAX_FILE_BYTES } else { MAX_JSON_BYTES }
 }
 
 /// Answers everything under `/v1`, and `/healthz`.

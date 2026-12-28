@@ -52,6 +52,12 @@ start
 check "health needs no key" 200 "$(curl -s -w ' %{http_code}' "$url/healthz")"
 check "a missing key is refused" 401 "$(curl -s -w ' %{http_code}' "$url/v1/sandboxes")"
 check "a wrong key is refused" 401 "$(curl -s -H 'Authorization: Bearer wrong' -w ' %{http_code}' "$url/v1/sandboxes")"
+# These promise a body that never comes. Nobody without the key can make the server wait for it.
+unsent=(-s -m 10 -X POST -H "Content-Length: 5000000" -w ' %{http_code}')
+check "a missing key is refused before the body" 401 "$(curl "${unsent[@]}" "$url/v1/sandboxes" || true)"
+check "a wrong key too" 401 "$(curl "${unsent[@]}" -X PUT -H 'Authorization: Bearer wrong' "$url/v1/sandboxes/any/files?path=/a" || true)"
+check "health doesn't wait for a body" 200 "$(curl "${unsent[@]}" -X GET "$url/healthz" || true)"
+check "the panel doesn't either without a session" 303 "$(curl "${unsent[@]}" -H "Origin: $url" "$url/app" || true)"
 
 made=$(call POST /v1/sandboxes '{"name":"demo"}')
 id=$(grep -oE '[0-9a-f]{32}' <<<"$made" | head -1)
@@ -111,6 +117,17 @@ check "a file can be written" 204 "$(call PUT "$one/files?path=/work/a%20b/c.txt
 check "and read" "hello 200" "$(call GET "$one/files?path=/work/a%20b/c.txt")"
 same "folders are listed" '[{"name":"a b","is_dir":true,"bytes":0}]' "$(json GET "$one/files/list?path=/work")"
 same "files are listed" '[{"name":"c.txt","is_dir":false,"bytes":5}]' "$(json GET "$one/files/list?path=/work/a%20b/")"
+send() { # method, path, file, more curl options
+  curl -s -m 10 -X "$1" -H "Authorization: Bearer $key" -H 'Expect:' --data-binary "@$3" -w ' %{http_code}' "${@:4}" "$url$2" || true
+}
+too_large='{"code":"invalid_body","message":"the request body couldn'"'"'t be read"} 413'
+head -c 5242881 /dev/zero >"$work/over-5mb"
+head -c 5242880 "$work/over-5mb" >"$work/5mb"
+head -c 262145 "$work/over-5mb" >"$work/over-256kb"
+check "a file can have 5 MB" 204 "$(send PUT "$one/files?path=/work/large" "$work/5mb")"
+check "but not more" "$too_large" "$(send PUT "$one/files?path=/work/large" "$work/over-5mb")"
+check "other bodies can only have 256 KB" "$too_large" "$(send POST "$one/exec" "$work/over-256kb")"
+check "which is noticed before the rest arrives" "$too_large" "$(send POST "$one/exec" "$work/over-256kb" -H 'Content-Length: 1000000')"
 check "a missing file" 404 "$(call GET "$one/files?path=/nope")"
 check "a relative path is refused" invalid_path "$(call GET "$one/files?path=nope")"
 check "no path is refused" invalid_path "$(call GET "$one/files")"

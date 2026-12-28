@@ -1,0 +1,56 @@
+namespace bloodbox
+
+const TEST_KEY: str = "0123456789abcdef0123456789abcdef"
+
+/// Sends this and says that nothing follows, and returns what the server answers.
+fn answer_to(request: str) -> str
+    needs { Traffic, Access, Sessions, Records, Vm, Busy, Settings, LinkUse, Proxies, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc }
+    fails { std.os.Errno }
+{
+    let (here, there) = pair("server")?
+    let client = std.os.from_raw(here)
+    let _ = send_all(client, std.bytes.of_str(request))
+    std.sys.Net.shutdown_write(client) catch { _ => {} }
+    serve_connection(std.os.from_raw(there))
+    let answer = std.bytes.Bytes.new()
+    while (std.sys.Net.recv_upto(client, mut answer, 65536) ?? 0) > 0 {}
+    std.sys.Net.close_quiet(move client)
+    std.text.from_utf8_lossy(answer)
+}
+
+test "only a client with the key or a session has its body read" {
+    provide { std.sys.Host, std.os.Libc, Traffic.Memory, Access.Key(TEST_KEY.clone()), Sessions.Memory, Records.Sqlite(""), Vm.Fake, Busy.Memory, Settings.Fixed(SMALL, "http://preview.localhost:8080", ""), LinkUse.Memory, Proxies.Live } {
+        let host = "Host: localhost\r\nOrigin: http://localhost\r\n"
+        let key = "Authorization: Bearer $TEST_KEY\r\n"
+        // The body never arrives, so an answer means that nobody waited for it.
+        for length in ["1", "5000000", "18446744073709551615"] {
+            assert answer_to("POST /v1/sandboxes HTTP/1.1\r\n${host}Content-Length: $length\r\n\r\n")?.starts_with("HTTP/1.1 401 ")
+            assert answer_to("GET /healthz HTTP/1.1\r\n${host}Content-Length: $length\r\n\r\n")?.starts_with("HTTP/1.1 200 ")
+            assert answer_to("POST /app HTTP/1.1\r\n${host}Content-Length: $length\r\n\r\n")?.starts_with("HTTP/1.1 303 ")
+        }
+        assert answer_to("POST /v1/sandboxes HTTP/1.1\r\n${host}Transfer-Encoding: chunked\r\n\r\n")?.starts_with("HTTP/1.1 401 ")
+        assert answer_to("POST /v1/sandboxes HTTP/1.1\r\n${host}${key}Content-Length: 1\r\n\r\n")?.is_empty()
+        assert answer_to("POST /v1/sandboxes HTTP/1.1\r\n${host}${key}Content-Length: 2\r\n\r\n{}")?.starts_with("HTTP/1.1 201 ")
+    }
+}
+
+test "each kind of body has its own limit" {
+    provide { std.sys.Host, std.os.Libc, Traffic.Memory, Access.Key(TEST_KEY.clone()), Sessions.Memory, Records.Sqlite(""), Vm.Fake, Busy.Memory, Settings.Fixed(SMALL, "http://preview.localhost:8080", ""), LinkUse.Memory, Proxies.Live } {
+        let host = "Host: localhost\r\nOrigin: http://localhost\r\n"
+        let key = "Authorization: Bearer $TEST_KEY\r\n"
+        let session = "Cookie: bloodbox_session=open\r\n"
+        Sessions.start("open")
+        for (start, most) in [
+            ("PUT /v1/sandboxes/a/files?path=/a HTTP/1.1\r\n$host$key", MAX_FILE_BYTES),
+            ("POST /v1/sandboxes HTTP/1.1\r\n$host$key", MAX_JSON_BYTES),
+            ("POST /v1/sandboxes/a/files HTTP/1.1\r\n$host$key", MAX_JSON_BYTES),
+            ("POST /app HTTP/1.1\r\n$host$session", MAX_FORM_BYTES),
+            ("POST /login HTTP/1.1\r\n$host", MAX_LOGIN_BYTES),
+        ] {
+            assert answer_to("${start}Content-Length: ${most + 1}\r\n\r\n")?.starts_with("HTTP/1.1 413 ")
+            // This waits for the body, and the client leaves without sending it.
+            assert answer_to("${start}Content-Length: $most\r\n\r\n")?.is_empty()
+        }
+        assert answer_to("POST /login HTTP/1.1\r\n${host}Content-Length: 36\r\n\r\nkey=$TEST_KEY")?.starts_with("HTTP/1.1 303 ")
+    }
+}
