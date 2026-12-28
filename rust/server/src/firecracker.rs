@@ -594,9 +594,13 @@ impl Firecracker {
         }
     }
 
-    async fn save_and_end(&self, id: &str) -> Result<(), VmError> {
+    /// Reserves the space for it, unless that was done before.
+    async fn save_and_end(&self, id: &str, space: Option<Reserved<'_>>) -> Result<(), VmError> {
         let _saving = self.saving.lock().await;
-        let _space = self.reserve_space(self.memory_mb(id))?;
+        let _space = match space {
+            Some(space) => space,
+            None => self.reserve_space(self.memory_mb(id))?,
+        };
         let part = self.begin_save(id)?;
         let paused = self.pause_into(id, &part).await;
         if paused.is_err() {
@@ -728,10 +732,12 @@ impl Orchestrator for Firecracker {
 
     async fn pause(&self, id: &str) -> Result<(), VmError> {
         self.check_setup(id).await?;
-        self.save_and_end(id).await
+        self.save_and_end(id, None).await
     }
 
     async fn resume(&self, spec: &VmSpec) -> Result<(), VmError> {
+        // It may have to be saved again. Finding out then that there's no room would be too late.
+        let space = self.reserve_space(spec.memory_mb.into())?;
         let slot = self.take_slot(spec)?;
         let folder = self.vms.join(&spec.id);
         let saved = self.saved.join(&spec.id);
@@ -755,7 +761,7 @@ impl Orchestrator for Firecracker {
         }
         if let Err(error) = self.run_restored(spec, slot).await {
             // It ran, so its disk may have changed. Save it again as it is now.
-            if let Err(VmError(reason)) = self.save_and_end(&spec.id).await {
+            if let Err(VmError(reason)) = self.save_and_end(&spec.id, Some(space)).await {
                 self.stop(&spec.id).await?;
                 return Err(VmError(format!(
                     "{error}. It could not be saved again: {reason}"
@@ -1170,7 +1176,7 @@ mod tests {
                 vm.process = Some(process);
             }
             let result = if pause {
-                firecracker.save_and_end("abc").await
+                firecracker.save_and_end("abc", None).await
             } else {
                 let part = firecracker.saved.join("copy.part");
                 fs::create_dir(&part)?;
@@ -1245,15 +1251,19 @@ mod tests {
         Ok(())
     }
 
+    fn most_that_fits_once(firecracker: &Firecracker) -> io::Result<u64> {
+        let space = statvfs(&firecracker.saved)?;
+        let free_mb = space.f_bavail.saturating_mul(space.f_frsize) / (1024 * 1024);
+        Ok(free_mb.saturating_sub(KEEP_FREE_DISK_MB) * 2 / 3)
+    }
+
     #[test]
     fn two_copies_never_count_on_the_same_space() -> io::Result<()> {
         let data = tempfile::tempdir()?;
         let firecracker = firecracker(data.path());
         fs::create_dir(&firecracker.saved)?;
-        let space = statvfs(&firecracker.saved)?;
-        let free_mb = space.f_bavail.saturating_mul(space.f_frsize) / (1024 * 1024);
         // One fits, but two don't.
-        let most = free_mb.saturating_sub(KEEP_FREE_DISK_MB) * 2 / 3;
+        let most = most_that_fits_once(&firecracker)?;
         let first = firecracker.reserve_space(most);
         assert!(first.is_ok());
         assert!(firecracker.reserve_space(most).is_err());
@@ -1267,6 +1277,54 @@ mod tests {
         files
             .iter()
             .try_for_each(|file| fs::write(folder.join(file), file))
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_stays_paused_if_there_is_no_room_to_save_it_again() -> io::Result<()> {
+        let data = tempfile::tempdir()?;
+        let firecracker = firecracker(data.path());
+        let saved = firecracker.saved.join("abc");
+        fs::create_dir(&firecracker.vms)?;
+        save(&saved, &[MEMORY, STATE, DISK])?;
+        let spec = VmSpec {
+            // No disk is that big.
+            memory_mb: u32::MAX,
+            ..spec(false)
+        };
+        let refused = firecracker.resume(&spec).await;
+        assert_eq!(
+            refused,
+            Err(VmError(
+                "not enough free disk space: this needs 4294967295 MB".into()
+            ))
+        );
+        assert!(is_complete(&saved));
+        assert!(firecracker.running().is_empty());
+        assert!(!firecracker.vms.join("abc").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn space_that_was_reserved_for_a_save_is_not_needed_twice() -> io::Result<()> {
+        let data = tempfile::tempdir()?;
+        let firecracker = firecracker(data.path());
+        let vm = firecracker.vms.join("abc");
+        save(&vm, &[DISK])?;
+        fs::create_dir(&firecracker.saved)?;
+        slow_api(&vm, 0)?;
+        // One save fits, but two don't.
+        let spec = VmSpec {
+            memory_mb: u32::try_from(most_that_fits_once(&firecracker)?).unwrap_or(u32::MAX),
+            ..spec(false)
+        };
+        assert!(firecracker.take_slot(&spec).is_ok());
+        let space = firecracker.reserve_space(spec.memory_mb.into());
+        assert!(space.is_ok());
+        assert!(firecracker.save_and_end("abc", None).await.is_err());
+        assert_eq!(firecracker.save_and_end("abc", space.ok()).await, Ok(()));
+        assert!(firecracker.saved.join("abc").join(DISK).exists());
+        assert!(firecracker.reserved.lock().is_ok_and(|mb| *mb == 0));
+        Ok(())
     }
 
     #[test]
