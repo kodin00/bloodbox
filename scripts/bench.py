@@ -49,7 +49,7 @@ def timed(name, *request):
 def memory_mb(name):
     """What each process of this name uses, with shared memory counted once."""
     found = []
-    for pid in subprocess.run(["pgrep", "-x", name], capture_output=True, text=True).stdout.split():
+    for pid in subprocess.run(["pgrep", "-x", name], capture_output=True, text=True, check=False).stdout.split():
         with open(f"/proc/{pid}/smaps_rollup") as file:
             found.append(sum(int(line.split()[1]) for line in file if line.startswith("Pss:")) / 1024)
     return found

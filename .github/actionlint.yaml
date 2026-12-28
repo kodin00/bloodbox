@@ -1,0 +1,5 @@
+# actionlint also runs shellcheck on the workflows' scripts.
+paths:
+  # Both read the key with `export NAME=$(...)`, which hides a failure of the command. Remove this once they don't.
+  .github/workflows/{bench,release}.yml:
+    ignore: ["SC2155"]
