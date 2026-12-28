@@ -66,7 +66,7 @@ Only the Firecracker backend can do these. All three save the sandbox's memory, 
 
 - **After an error, the server looks at what really exists**, not at what should have happened. If the VM
   still runs, a failed pause changes nothing. If the save is still complete, a failed resume can be tried
-  again.
+  again. If the result can't be written to the database, clean-up writes it later.
 - **A save gets its final name last**, so a crash never leaves half a save that looks complete.
 - **A restored VM has the old time and address.** A small root helper inside the VM corrects both. It
   only accepts connections from the server, not from programs in the sandbox.
@@ -92,7 +92,9 @@ Only the Firecracker backend can do these. All three save the sandbox's memory, 
 **Only one server** can use a database or a data folder at a time.
 
 **Clean-up** runs at startup and every 15 seconds. It compares the records with the VMs that are really
-running or saved, marks missing ones as `failed`, stops unknown ones, and deletes expired sandboxes.
+running or saved, marks missing ones as `failed`, stops unknown ones, and deletes expired sandboxes. A
+sandbox that still runs after a failed pause or a resume becomes `running` again. One that was never used,
+because creating it didn't finish, is stopped.
 Restarting the server stops all microVMs, but paused sandboxes and snapshots stay.
 
 ## Limits

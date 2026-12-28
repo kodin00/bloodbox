@@ -199,6 +199,9 @@ pub(crate) struct Inner<O> {
     /// Saving a sandbox cuts its connections. The number is odd while it's being saved, and changes with
     /// each save.
     saves: Mutex<HashMap<String, u64>>,
+    /// Sandboxes that were resumed and run, but are still recorded as `starting` because writing that failed.
+    /// Clean-up tries it again. In the database, they look like ones that never finished starting.
+    resumed: Mutex<HashSet<String>>,
 }
 
 impl<O> Clone for Sandboxes<O> {
@@ -243,6 +246,7 @@ impl<O: Orchestrator> Sandboxes<O> {
             work: TaskTracker::new(),
             busy: Mutex::default(),
             saves: Mutex::default(),
+            resumed: Mutex::default(),
         }))
     }
 
@@ -425,6 +429,7 @@ impl<O: Orchestrator> Sandboxes<O> {
             return Err(Error::StopFailed { id, reason });
         }
         self.saves().remove(&id);
+        self.resumed().remove(&id);
         store.remove(id).await?;
         Ok(())
     }
@@ -639,6 +644,13 @@ impl<O: Orchestrator> Sandboxes<O> {
 
     fn saves(&self) -> MutexGuard<'_, HashMap<String, u64>> {
         self.0.saves.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn resumed(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.0
+            .resumed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn begin_save(&self, id: &str) {

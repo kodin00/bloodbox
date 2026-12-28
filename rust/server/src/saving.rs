@@ -120,10 +120,11 @@ impl<O: Orchestrator> Sandboxes<O> {
             }
             return Err(Error::StartFailed { id, reason });
         }
-        store
-            .finish_start(id.clone(), Ok(()))
-            .await?
-            .ok_or_else(|| Error::Internal(format!("sandbox {id} changed while resuming")))
+        let started = store.finish_start(id.clone(), Ok(())).await;
+        if started.is_err() {
+            self.resumed().insert(id.clone());
+        }
+        started?.ok_or_else(|| Error::Internal(format!("sandbox {id} changed while resuming")))
     }
 
     /// Saves a copy of a running sandbox. New sandboxes can start from it.

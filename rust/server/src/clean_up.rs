@@ -35,10 +35,13 @@ impl<O: Orchestrator> Sandboxes<O> {
             // Read it now that nothing else can start or stop it. An older answer could be from before
             // the sandbox finished starting.
             let state = store.get(id.clone()).await?.map(|found| found.state);
+            let is_unknown = match state {
+                None | Some(State::Failed) => true,
+                Some(State::Starting) => !self.resumed().contains(id),
+                Some(_) => false,
+            };
             // Never one that was saved since the VMs were listed, because stopping it would delete that.
-            if matches!(state, None | Some(State::Starting | State::Failed))
-                && !orchestrator.saved().await?.contains(id)
-            {
+            if is_unknown && !orchestrator.saved().await?.contains(id) {
                 // One stuck VM must not hold up the rest. The next run tries it again.
                 if let Err(VmError(reason)) = orchestrator.stop(id).await {
                     eprintln!("bloodbox: could not stop sandbox {id}: {reason}");
@@ -123,10 +126,19 @@ impl<O: Orchestrator> Sandboxes<O> {
         if fits {
             return Ok(());
         }
+        let is_saved = orchestrator.saved().await?.contains(&id);
+        let is_alive = orchestrator.list().await?.contains(&id);
         let reason = match state {
-            // Only a crash leaves these behind. If everything was saved, nothing is lost.
-            State::Starting | State::Pausing | State::Failed if saved.contains(&id) => {
+            // Only a crash or a failed write leaves these behind. If everything was saved, nothing is lost.
+            State::Starting | State::Pausing | State::Failed if is_saved => {
                 store.finish_pause(id, state, String::new()).await?;
+                return Ok(());
+            }
+            // Pausing it failed, and so did writing that down.
+            State::Pausing if is_alive => return Ok(store.cancel_pause(id).await?),
+            State::Starting if is_alive && self.resumed().contains(&id) => {
+                store.finish_start(id.clone(), Ok(())).await?;
+                self.resumed().remove(&id);
                 return Ok(());
             }
             State::Starting => "the server stopped while this was starting",
