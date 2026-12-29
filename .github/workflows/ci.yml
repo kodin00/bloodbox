@@ -33,7 +33,7 @@ jobs:
       # Every check runs, even if one before it failed.
       - run: actionlint
         if: ${{ !cancelled() }}
-      - run: shellcheck --severity=warning scripts/*.sh sdk/*.sh deploy/*.sh deploy/bloodbox-init blood/*.sh
+      - run: shellcheck --severity=warning install.sh scripts/*.sh sdk/*.sh deploy/*.sh deploy/bloodbox-init blood/*.sh
         if: ${{ !cancelled() }}
       - run: ruff check
         if: ${{ !cancelled() }}
@@ -240,7 +240,7 @@ jobs:
           # GitHub's machines come with another package of Docker, which a new server doesn't have.
           sudo apt-get remove -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
           # The guides clone from GitHub. This gives them the version to test.
-          git config --global "url.file://$PWD.insteadOf" https://github.com/tonychang04/bloodbox
+          git config --global "url.file://$PWD.insteadOf" https://github.com/kodin00/bloodbox
       - run: scripts/test-docs.sh ${{ matrix.version }}
       - name: Logs
         if: failure()

@@ -1,12 +1,11 @@
 # Run bloodbox on your own server
 
-This sets up the server with Firecracker microVMs. It takes about 15 minutes. These are the
-steps for the Rust version, which is the better choice for a real server. There are also
-[steps for the Blood version](#install-the-blood-version).
+This sets up the server with Firecracker microVMs. It installs the Rust version, which is the better choice for a real
+server. There are also [steps for the Blood version](#install-the-blood-version).
 
 ## What you need
 
-- A Debian or Ubuntu server that you control, x86_64 or arm64
+- A server that you control with Ubuntu 22.04 or newer, or Debian 12 or newer, x86_64 or arm64
 - KVM: `ls /dev/kvm` must find it. Dedicated servers usually have it. A cloud VM needs nested
   virtualization, which some providers don't offer.
 - At least 4 CPUs, 8 GB of memory and 30 GB of free disk
@@ -17,25 +16,23 @@ Use a server that does nothing else important. bloodbox is an experiment.
 ## Install
 
 ```sh
-sudo apt update
-sudo apt install -y build-essential curl docker.io e2fsprogs git iptables musl-tools nftables openssl util-linux
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
-
-git clone https://github.com/tonychang04/bloodbox && cd bloodbox/rust
-cargo build --release -p bloodbox
-rustup target add "$(uname -m)-unknown-linux-musl"
-cargo build --release -p bloodbox-agent --target "$(uname -m)-unknown-linux-musl"
-sudo ../deploy/install.sh
+curl -fsSL https://raw.githubusercontent.com/kodin00/bloodbox/main/install.sh | sudo bash
 ```
+
+[The script](../install.sh) downloads the latest [release](https://github.com/kodin00/bloodbox/releases) for your
+processor, installs the packages that are missing, and runs the installer in the download. To choose a release, use
+`sudo BLOODBOX_VERSION=v0.1.0 bash` at the end instead.
 
 Docker is only used to build sandbox images. The installer checks the checksums of everything it
 downloads, creates a `bloodbox` user, and starts two services, `bloodbox-network` and `bloodbox`, and a timer that
 checks the firewall rules.
 
-### Install a download instead
+The arm64 download is built automatically, but hasn't been tested on a real arm64 server yet.
 
-If there's a [release](https://github.com/tonychang04/bloodbox/releases), you don't need Rust. Take the file for
-your processor (`uname -m` shows which) and its `.sha256` file, and then:
+### Install a download by hand
+
+Take the file for your processor (`uname -m` shows which) and its `.sha256` file from the
+[latest release](https://github.com/kodin00/bloodbox/releases/latest), and then:
 
 ```sh
 sudo apt install -y curl docker.io e2fsprogs iptables nftables openssl util-linux
@@ -44,7 +41,21 @@ tar xzf "bloodbox-linux-$(uname -m).tar.gz" && cd "bloodbox-linux-$(uname -m)"
 sudo ./deploy/install.sh
 ```
 
-The arm64 download is built automatically, but hasn't been tested on a real arm64 server yet.
+### Build it yourself
+
+This takes about 15 minutes.
+
+```sh
+sudo apt update
+sudo apt install -y build-essential curl docker.io e2fsprogs git iptables musl-tools nftables openssl util-linux
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
+
+git clone https://github.com/kodin00/bloodbox && cd bloodbox/rust
+cargo build --release -p bloodbox
+rustup target add "$(uname -m)-unknown-linux-musl"
+cargo build --release -p bloodbox-agent --target "$(uname -m)-unknown-linux-musl"
+sudo ../deploy/install.sh
+```
 
 ### Try it
 
@@ -79,8 +90,8 @@ the data and secrets of all sandboxes.
 
 ### Install the Blood version
 
-This replaces the steps in [Install](#install). Blood needs Clang 16 or newer, which Ubuntu 24.04 and Debian 13
-have.
+This replaces the steps in [Build it yourself](#build-it-yourself). Blood needs Clang 16 or newer, which Ubuntu 24.04
+and Debian 13 have.
 
 ```sh
 sudo apt update
@@ -88,7 +99,7 @@ sudo apt install -y clang curl docker.io e2fsprogs git iptables nftables openssl
 curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
 export PATH="$HOME/.blood/bin:$PATH"
 
-git clone https://github.com/tonychang04/bloodbox && cd bloodbox/blood
+git clone https://github.com/kodin00/bloodbox && cd bloodbox/blood
 blood pkg fetch
 blood build bloodbox.main -o ../bloodbox-server
 blood build agent.main -o ../bloodbox-agent
@@ -204,7 +215,7 @@ Start with the defaults, watch `free -m` while your real work runs, and raise th
 | Task | Command |
 |---|---|
 | See what's happening | `journalctl -u bloodbox -f` |
-| Upgrade | `git pull`, build again, then `sudo ../deploy/install.sh`. [Rebuild your own images](EXTENDING.md#add-an-image) too, because they contain the agent. Paused sandboxes and snapshots may not load anymore if Firecracker's version changed, so copy important files out first. |
+| Upgrade | Run the [install command](#install) again. If you built bloodbox yourself, `git pull`, build again, then `sudo ../deploy/install.sh`. Both stop all running sandboxes. [Rebuild your own images](EXTENDING.md#add-an-image) too, because they contain the agent. Paused sandboxes and snapshots may not load anymore if Firecracker's version changed, so copy important files out first. |
 | Change the API key | Edit `/etc/bloodbox/bloodbox.env`, then restart |
 | Back up | Copy `/etc/bloodbox/bloodbox.env`. Sandboxes are temporary and aren't backed up. |
 
@@ -245,7 +256,7 @@ Restart the server afterwards to remove the network devices. If you [made a disk
 On a Linux machine with Docker, you can run sandboxes as containers. They share the machine's
 kernel and can reach its network, so **don't use this for code you don't trust**.
 
-Build bloodbox as in [Install](#install), without the last step, which runs the installer. Then, from the
+Build bloodbox as in [Build it yourself](#build-it-yourself), without the last step, which runs the installer. Then, from the
 top folder of the repository:
 
 ```sh

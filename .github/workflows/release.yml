@@ -4,7 +4,7 @@ on:
   push:
     tags: ["v*"]
   pull_request:
-    paths: [.github/workflows/release.yml, deploy/**, images/**]
+    paths: [.github/workflows/release.yml, install.sh, deploy/**, images/**]
 permissions:
   contents: read
 jobs:
@@ -53,15 +53,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: bloodbox-linux-x86_64
+          path: release
+      # The same as the command in README.md, but with the files from this build.
       - name: Install the download and run code in a microVM
         run: |
-          sha256sum -c bloodbox-linux-x86_64.tar.gz.sha256
-          tar xzf bloodbox-linux-x86_64.tar.gz
-          cd bloodbox-linux-x86_64
-          sudo ./deploy/install.sh
+          curl -fsSL "file://$PWD/install.sh" | sudo BLOODBOX_RELEASE_URL="file://$PWD/release" bash
           BLOODBOX_API_KEY=$(sudo sed -n 's/^BLOODBOX_API_KEY=//p' /etc/bloodbox/bloodbox.env)
           export BLOODBOX_API_KEY
           id=$(bloodbox create --name hello)

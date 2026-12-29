@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs the commands from README.md, docs/ and sdk/README.md exactly as they are written there, so the guides can't
-# become wrong unnoticed. Installs bloodbox and removes it again.
+# become wrong unnoticed. Installs bloodbox and removes it again. The README's install command needs a release, so
+# .github/workflows/release.yml tests install.sh instead.
 #
 #   scripts/test-docs.sh rust|blood
 #
@@ -51,13 +52,13 @@ start() { # name, folder, commands
 stop() { kill -- "-$server"; wait "$server" 2>/dev/null || true; }
 
 if [ "$version" = rust ]; then
-  install='## Install' readme='## Try it' docker='## Without KVM' agent=
+  install='### Build it yourself' source='## Run it from source' docker='## Without KVM' agent=
 else
-  install='### Install the Blood version' readme='## Two languages' docker='## Without KVM' agent='agent=bloodbox-agent'
+  install='### Install the Blood version' source='## The Blood version' docker='## Without KVM' agent='agent=bloodbox-agent'
 fi
 
-mkdir "$work/readme" "$work/server" "$work/app"
-start "README: $readme" "$work/readme" "$(block README.md "$readme")"
+mkdir "$work/source" "$work/server" "$work/app"
+start "Developing: $source" "$work/source" "$(block docs/DEVELOPING.md "$source")"
 key=$(grep -xE '[0-9a-f]{64}' "$work/server.log")
 check "the website works" 200 "$(curl -s -o /dev/null -w '%{http_code}' "$url/")"
 check "the printed key signs in" "303 $url/app" \
@@ -73,6 +74,8 @@ follow "Deploy guide: $install" "$work/server" "$(block docs/DEPLOY.md "$install
 repo=$work/server/bloodbox
 printed=$(follow 'Deploy guide: Try it' "$HOME" "$(block docs/DEPLOY.md '### Try it')")
 check "the deploy guide's example works" 42 "$printed"
+printed=$(follow 'README: Your first sandbox' "$HOME" "$(block README.md '## Your first sandbox')")
+check "the README's example works" 42 "$printed"
 
 echo "== Extending: Add an image"
 mkdir "$repo/images/data"
