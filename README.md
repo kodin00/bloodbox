@@ -1,19 +1,84 @@
+<!-- Classification: PUBLIC -->
 <p align="center"><a href="https://bloodbox.vercel.app"><img src="docs/banner.jpg" alt="bloodbox: run code you don't trust on a server you own" width="100%"></a></p>
 
 <p align="center"><b>Fast. Open source. Bring your own compute.</b><br>
 Sandboxes for AI agents. Each one is a real Linux microVM on your own server.</p>
 
-<p align="center"><a href="#try-it">Try it</a> · <a href="docs/DEPLOY.md">Install it</a> · <a href="#how-fast-is-it">Numbers</a> · <a href="sdk">Python, TypeScript and MCP</a> · <a href="docs/EXTENDING.md">API</a></p>
-
-```console
-$ id=$(bloodbox create --name demo)
-$ bloodbox exec "$id" python3 -c 'print(6 * 7)'
-42
-$ bloodbox rm "$id"
-```
+<p align="center"><a href="#install">Install</a> · <a href="#your-first-sandbox">First sandbox</a> · <a href="#how-fast-is-it">Numbers</a> · <a href="sdk">Python, TypeScript and MCP</a> · <a href="docs/EXTENDING.md">API</a></p>
 
 > **This is an experiment. Don't use it for anything that matters yet.** No person has done a
 > [security review](SECURITY.md) so far.
+
+## Install
+
+On your server, run:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kodin00/bloodbox/main/install.sh | sudo bash
+```
+
+That's all. It downloads the [latest release](https://github.com/kodin00/bloodbox/releases/latest), checks it, installs
+what's missing, such as Docker to build images, and starts bloodbox as a service.
+
+**You need** a server with:
+
+- Ubuntu 22.04 or newer, or Debian 12 or newer. The tests run on Ubuntu, with x86_64. There's a download for arm64 too,
+  but nobody has tested it on a real server yet.
+- KVM, so `ls /dev/kvm` must find it. Dedicated servers usually have it. A cloud VM needs nested virtualization.
+- At least 4 CPUs, 8 GB of memory and 30 GB of free disk
+
+**To upgrade**, run the same command again. It keeps your settings and paused sandboxes, but stops the running ones.
+[Read this first](docs/DEPLOY.md#look-after-it) if you have paused sandboxes or your own images. The same page shows how
+to remove bloodbox.
+
+You can [read the script](install.sh) before you run it, or [do the same steps by hand](docs/DEPLOY.md#install).
+
+## Your first sandbox
+
+On the server:
+
+```sh
+export BLOODBOX_API_KEY=$(sudo sed -n 's/^BLOODBOX_API_KEY=//p' /etc/bloodbox/bloodbox.env)
+id=$(bloodbox create --name hello)
+bloodbox exec "$id" python3 -c 'print(6 * 7)'
+bloodbox rm "$id"
+```
+
+This prints `42`. Some more things to try, before you delete the sandbox:
+
+| | |
+|---|---|
+| `bloodbox shell "$id"` | Open a terminal in it |
+| `bloodbox cp main.py "$id":/work/main.py` | Copy a file into it |
+| `bloodbox pause "$id"` and `bloodbox resume "$id"` | Freeze it with its running programs, and continue later |
+| `bloodbox fork "$id"` | Copy it while it runs |
+| `bloodbox help` | See everything else |
+
+**To use the control panel in your browser,** connect from your own computer with
+`ssh -L 8080:127.0.0.1:8080 your-server`, open <http://127.0.0.1:8080/app>, and sign in with the API key.
+
+bloodbox only listens on the server itself. [Give it a domain](docs/DEPLOY.md#open-it-to-other-machines) to reach it from
+other machines, and use it from [Python, TypeScript or an AI agent](sdk).
+
+## What's in the box
+
+| | |
+|---|---|
+| **Real microVMs** | Every sandbox has its own Linux kernel, with [Firecracker](https://firecracker-microvm.github.io) |
+| **Pause and resume** | Freeze a sandbox with its running programs, and continue it later. With `--pause-on-timeout`, that also happens when its time is up, so no work is lost |
+| **Copy and save** | Start copies of a running sandbox, or new ones from a snapshot |
+| **Live terminal** | In your browser, or with `bloodbox shell` |
+| **Background programs** | Start a server, follow its output, and share it with a secret link |
+| **A closed network** | Sandboxes reach the internet, but not your server, each other or your private network |
+| **Limits and secrets** | Allow only some websites, and let code use an API without seeing its key |
+| **Overselling** | Promise more CPU and memory than the server has, with limits that protect it |
+| **Your own images** | An image is a Dockerfile |
+| **Many ways to use it** | HTTP API, control panel, command line, [Python, TypeScript and MCP](sdk) |
+
+Pausing, copying and the closed network need the Firecracker backend. There's also a Docker backend for machines without
+KVM, but only for code you trust.
+
+It doesn't have GPUs, user accounts or several servers.
 
 ## How fast is it?
 
@@ -39,43 +104,6 @@ because it can share the content of disks.
 
 Measure your own server with [`scripts/bench.py`](scripts/bench.py).
 
-## What's in the box
-
-| | |
-|---|---|
-| **Real microVMs** | Every sandbox has its own Linux kernel, with [Firecracker](https://firecracker-microvm.github.io) |
-| **Pause and resume** | Freeze a sandbox with its running programs, and continue it later. With `--pause-on-timeout`, that also happens when its time is up, so no work is lost |
-| **Copy and save** | Start copies of a running sandbox, or new ones from a snapshot |
-| **Live terminal** | In your browser, or with `bloodbox shell` |
-| **Background programs** | Start a server, follow its output, and share it with a secret link |
-| **A closed network** | Sandboxes reach the internet, but not your server, each other or your private network |
-| **Limits and secrets** | Allow only some websites, and let code use an API without seeing its key |
-| **Overselling** | Promise more CPU and memory than the server has, with limits that protect it |
-| **Your own images** | An image is a Dockerfile |
-| **Many ways to use it** | HTTP API, control panel, command line, [Python, TypeScript and MCP](sdk) |
-
-Pausing, copying and the closed network need the Firecracker backend. There's also a Docker backend for machines without
-KVM, but only for code you trust.
-
-It doesn't have GPUs, user accounts or several servers.
-
-## Try it
-
-You need [rustup](https://rustup.rs), Git and a C compiler. On Ubuntu or Debian,
-`sudo apt install build-essential git` installs the last two. This starts the whole server with a fake backend, which
-doesn't start VMs and only repeats your commands back:
-
-```sh
-git clone https://github.com/tonychang04/bloodbox && cd bloodbox/rust
-export BLOODBOX_API_KEY="$(openssl rand -hex 32)" && echo "$BLOODBOX_API_KEY"
-cargo run -p bloodbox
-```
-
-Open <http://127.0.0.1:8080/app> and sign in with the key.
-
-**For real microVMs, follow [Run bloodbox on your own server](docs/DEPLOY.md).** It needs Linux with
-KVM.
-
 ## How it works
 
 ```
@@ -91,68 +119,22 @@ Browser, command line or agent
 
 The server doesn't run as root. A small script sets up the network once, when the machine boots.
 
-- [Run it on your own server](docs/DEPLOY.md), including how much to oversell
-- [Use it from Python, TypeScript or an AI agent](sdk)
-- [Extend it](docs/EXTENDING.md) with images, backends and new actions, and the full API
-- [The design](docs/SPEC.md)
+## Two versions
 
-## Two languages
+bloodbox is also a test of [Blood](https://blood-lang.org), a new programming language. The whole project exists twice, in
+[`rust/`](rust) and [`blood/`](blood), and the two are interchangeable. **The installer uses the Rust version**, which is
+the better choice for a real server, because Blood is still pre-alpha.
+[More about the Blood version](docs/DEVELOPING.md#the-blood-version).
 
-bloodbox is also a test of [Blood](https://blood-lang.org), a new programming language. The whole
-project exists twice: [`rust/`](rust) and [`blood/`](blood) each have a server, website, command line,
-agent, and Docker and Firecracker backends. **They're interchangeable.** They use the same API, database and
-files, and each one's command line works with the other's server. A paused Firecracker sandbox can even be
-resumed by the other version. Only with Docker, the Rust server needs the Rust agent.
+## Read more
 
-CI runs the same checks on both: more than 80 API checks, a comparison of every page of the website, the
-same agent tests, and the same tests with real microVMs.
-
-The Blood version also has `bloodbox top`, a terminal dashboard to watch and control all sandboxes. It works with
-either server.
-
-<img src="docs/top.png" alt="bloodbox top: server use, a list of sandboxes, and the output of a program" width="640">
-
-**For a real server, use the Rust version.** Blood is still pre-alpha. The Blood version also has a few limits:
-
-- Requests with secrets go through `openssl`, and the command line uses `curl`, because Blood's own TLS isn't
-  audited yet. `bloodbox shell` only works over an SSH tunnel.
-- The Docker backend needs Docker on Linux itself, not Docker Desktop. Delete Docker sandboxes before you switch
-  versions, because each version only finds its own containers.
-- It answers up to 240 connections at once, and preview links can use half of them. A sandbox with limited
-  internet access can have 32 connections open, and all of them together 180.
-
-To try it, you need curl, Git and Clang 16 or newer: `sudo apt install clang curl git` on Ubuntu 24.04 or Debian 13. If that isn't your default `clang`, set `BLOOD_CC` to its path. The first
-line installs [Blood](https://github.com/anomalyco/blood) 0.0.25 in your home folder.
-
-```sh
-curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
-export PATH="$HOME/.blood/bin:$PATH"
-
-git clone https://github.com/tonychang04/bloodbox && cd bloodbox/blood
-export BLOODBOX_API_KEY="$(openssl rand -hex 32)" && echo "$BLOODBOX_API_KEY"
-blood pkg fetch
-blood run
-```
-
-For real microVMs, [the deploy guide](docs/DEPLOY.md#install-the-blood-version) has the steps.
-
-## Test it
-
-| What | Command |
+| | |
 |---|---|
-| Rust | `cd rust && cargo test --workspace` |
-| Blood | `cd blood && blood pkg fetch && blood test` |
-| The SDKs | `cd sdk/python && python3 -m unittest tests.test_unit`, and `cd sdk/typescript && npm ci && npm run test:unit` |
-| Lints | `cargo clippy --workspace --all-targets` in `rust`, `blood lint --dead` in `blood`, `npm run lint` in `sdk/typescript`, and `ruff check` and `actionlint` in the top folder |
-| Either one, over HTTP | `scripts/contract.sh path/to/bloodbox` |
-| Both websites | `scripts/compare-web.sh path/to/rust/bloodbox path/to/blood/bloodbox` |
-| Many clients, broken connections and crashes | `scripts/stress.py path/to/bloodbox` |
-| Real sandboxes | `scripts/e2e.sh docker` or `scripts/e2e.sh firecracker`, on a running server |
-| These guides | `scripts/test-docs.sh rust` or `scripts/test-docs.sh blood`, on a clean Ubuntu machine that you can throw away |
-| Changing versions | `scripts/switch.sh path/to/the/other/bloodbox`, on an installed server |
-
-CI runs all of them for every pull request, including real microVMs. [`scripts/bench.py`](scripts/bench.py) measures the
-speed.
+| [Run it on your own server](docs/DEPLOY.md) | Domains, settings, overselling, and what to do if something goes wrong |
+| [SDKs](sdk) | Python, TypeScript and MCP |
+| [Extend it](docs/EXTENDING.md) | Your own images, backends and actions, and the full API |
+| [Work on it](docs/DEVELOPING.md) | Run it from source, without KVM, and test it |
+| [The design](docs/SPEC.md) | How it works, and why |
 
 ## License
 
