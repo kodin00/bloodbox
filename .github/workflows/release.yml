@@ -1,5 +1,6 @@
 name: Release
-# A tag like v0.1.0 builds the downloads, tests them, and makes a draft of the release. A person publishes it.
+# A tag like v0.1.0 builds the downloads, tests them, and adds them to its release. If there's no release yet, this makes
+# a draft, and a person publishes it.
 on:
   push:
     tags: ["v*"]
@@ -69,7 +70,7 @@ jobs:
           id=$(bloodbox create --name hello)
           [ "$(bloodbox exec "$id" python3 -c 'print(6 * 7)')" = 42 ]
           bloodbox rm "$id"
-  draft:
+  release:
     if: github.ref_type == 'tag'
     needs: test
     runs-on: ubuntu-24.04
@@ -82,4 +83,11 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --prerelease --generate-notes bloodbox-linux-*
+        # Making a release on GitHub's website also makes the tag, so the release may already be there. It isn't a
+        # prerelease, because install.sh takes the latest release, and GitHub leaves prereleases out of that.
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber bloodbox-linux-*
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --generate-notes bloodbox-linux-*
+          fi
